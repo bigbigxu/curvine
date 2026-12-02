@@ -298,14 +298,13 @@ impl DBEngine {
 
     // Create a checkpoint.
     pub fn create_checkpoint(&self, id: u64) -> CommonResult<String> {
-        self.flush(true)?;
-        self.create_flushed_checkpoint(id)
+        self.create_flushed_checkpoint(id, false)
     }
 
     // Create a checkpoint without flushing first. The caller must call `flush(true)`
     // before, so the checkpoint holds every write. Callers that time the flush and the
     // checkpoint separately use this; everyone else uses `create_checkpoint`.
-    pub fn create_flushed_checkpoint(&self, id: u64) -> CommonResult<String> {
+    pub fn create_flushed_checkpoint(&self, id: u64, flush: bool) -> CommonResult<String> {
         let checkpoint_path = self.get_checkpoint_path(id);
         let existed = FileUtils::exists(&checkpoint_path);
 
@@ -318,8 +317,16 @@ impl DBEngine {
         }
 
         FileUtils::create_parent_dir(&checkpoint_path, true)?;
+        if flush {
+            self.flush(true)?;
+        }
+
         let checkpoint = try_err!(Checkpoint::new(&self.db));
-        checkpoint.create_checkpoint(&checkpoint_path)?;
+        if flush {
+            checkpoint.create_checkpoint(&checkpoint_path)?;
+        } else {
+            checkpoint.create_checkpoint_with_log_size(&checkpoint_path, u64::MAX)?;
+        }
 
         info!(
             "created checkpoint successfully, id: {}, path: {}, existed_before: {}",
