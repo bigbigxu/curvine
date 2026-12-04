@@ -124,10 +124,14 @@ pub struct StoredSnapshot {
 
 impl StoredSnapshot {
     pub fn meta(&self) -> SnapshotMetaOf<LabTypeConfig> {
-        SnapshotMetaOf {
-            last_log_id: self.data.apply_state.applied.clone(),
+        SnapshotMetaOf::<LabTypeConfig> {
+            last_log_id: self.data.apply_state.applied,
             last_membership: self.last_membership.clone(),
         }
+    }
+    
+    pub fn index(&self) -> u64 {
+        self.data.apply_state.applied.map(|x| x.index).unwrap_or(0)
     }
 }
 

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod rocks_log_store;
+mod log_store;
+pub use log_store::LogStore;
 
+mod rocks_log_store;
 pub use rocks_log_store::RocksLogStore;

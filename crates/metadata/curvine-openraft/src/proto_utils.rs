@@ -25,12 +25,15 @@ use openraft_core::vote::RaftLeaderId;
 
 use crate::codec::{
     ApplyStateProto, EntryPayloadProto, EntryProto, LeaderIdProto, LogIdProto, MembershipConfig,
-    MembershipNode, MembershipProto, SnapshotDataProto, SnapshotProto, StoredMembershipProto,
+    MembershipNode, MembershipProto, SnapshotDataProto, SnapshotFileInfoProto,
+    SnapshotFileListProto, SnapshotProto, StoredMembershipProto,
 };
 use crate::types::ApplyState;
 use crate::types::LabCommand;
 use crate::types::LabNode;
 use crate::types::SnapshotData;
+use crate::types::SnapshotFileInfo;
+use crate::types::SnapshotFileList;
 use crate::types::StoredSnapshot;
 use crate::{Config, Entry, LabError, LabResult, LogId};
 
@@ -206,11 +209,53 @@ impl ProtoUtils {
         })
     }
 
+    pub fn snapshot_file_info_to_proto(info: &SnapshotFileInfo) -> SnapshotFileInfoProto {
+        SnapshotFileInfoProto {
+            path: info.path.clone(),
+            mtime: info.mtime,
+            ctime: info.ctime,
+            len: info.len,
+            checksum: info.checksum,
+        }
+    }
+
+    pub fn snapshot_file_info_from_proto(proto: SnapshotFileInfoProto) -> SnapshotFileInfo {
+        SnapshotFileInfo {
+            path: proto.path,
+            mtime: proto.mtime,
+            ctime: proto.ctime,
+            len: proto.len,
+            checksum: proto.checksum,
+        }
+    }
+
+    pub fn snapshot_file_list_to_proto(list: &SnapshotFileList) -> SnapshotFileListProto {
+        SnapshotFileListProto {
+            dir: list.dir.clone(),
+            files: list
+                .files
+                .iter()
+                .map(Self::snapshot_file_info_to_proto)
+                .collect(),
+        }
+    }
+
+    pub fn snapshot_file_list_from_proto(proto: SnapshotFileListProto) -> SnapshotFileList {
+        SnapshotFileList {
+            dir: proto.dir,
+            files: proto
+                .files
+                .into_iter()
+                .map(Self::snapshot_file_info_from_proto)
+                .collect(),
+        }
+    }
+
     pub fn snapshot_data_to_proto(data: &SnapshotData) -> SnapshotDataProto {
         SnapshotDataProto {
             node_id: data.node_id,
             create_time: data.create_time,
-            snapshot_id: data.snapshot_id,
+            files_data: Some(Self::snapshot_file_list_to_proto(&data.files_data)),
             apply_state: Some(Self::apply_state_to_proto(&data.apply_state)),
         }
     }
@@ -219,10 +264,13 @@ impl ProtoUtils {
         let apply_state = proto
             .apply_state
             .ok_or_else(|| LabError::invalid("snapshot has no apply state"))?;
+        let files_data = proto
+            .files_data
+            .ok_or_else(|| LabError::invalid("snapshot has no file list"))?;
         Ok(SnapshotData {
             node_id: proto.node_id,
             create_time: proto.create_time,
-            snapshot_id: proto.snapshot_id,
+            files_data: Self::snapshot_file_list_from_proto(files_data),
             apply_state: Self::apply_state_from_proto(apply_state)?,
         })
     }
@@ -245,7 +293,7 @@ impl ProtoUtils {
             .ok_or_else(|| LabError::invalid("snapshot has no data"))?;
         Ok(StoredSnapshot {
             last_membership: Self::stored_membership_from_proto(last_membership)?,
-            data: Self::snapshot_data_from_proto(data)?,
+            data: Self::snapshot_data_from_proto(data)?
         })
     }
 }

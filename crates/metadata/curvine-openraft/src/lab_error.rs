@@ -185,6 +185,12 @@ impl From<InitializeError<Config>> for LabError {
     }
 }
 
+impl From<openraft_core::ConfigError> for LabError {
+    fn from(value: openraft_core::ConfigError) -> Self {
+        Self::other(value)
+    }
+}
+
 impl From<Infallible> for LabError {
     fn from(value: Infallible) -> Self {
         match value {}

@@ -72,16 +72,13 @@ message SnapshotFileListProto {
 message SnapshotDataProto {
     uint64 node_id = 1;
     uint64 create_time = 2;
-    optional bytes bytes_data = 3;
-    optional SnapshotFileListProto files_data = 4;
-    ApplyStateProto apply_state = 5;
-    optional uint64 bytes_checksum = 6;
+    SnapshotFileListProto files_data = 3;
+    ApplyStateProto apply_state = 4;
 }
 
 message SnapshotProto {
-    LogIdProto last_log_id = 1;
-    StoredMembershipProto last_membership = 2;
-    SnapshotDataProto data = 3;
+    StoredMembershipProto last_membership = 1;
+    SnapshotDataProto data = 2;
 }
 
 enum KvCommandKind {

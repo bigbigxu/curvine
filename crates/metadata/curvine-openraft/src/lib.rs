@@ -18,7 +18,7 @@ mod lab_error;
 pub use lab_error::LabError;
 
 mod log;
-pub use log::RocksLogStore;
+pub use log::{LogStore, RocksLogStore};
 
 mod state_machine;
 pub use state_machine::{KvCommand, RocksSnapshotBuilder, RocksStateMachine};
