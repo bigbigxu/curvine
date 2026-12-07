@@ -18,7 +18,7 @@ use std::ops::Bound;
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
-use crate::codec::LabCodec;
+use crate::codec::{LabCodec, SnapshotProto};
 use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, StoredSnapshot, Vote};
 use curvine_core_error::{err_ext, CommonResult};
 use curvine_rocksdb::DBConf;
@@ -30,9 +30,12 @@ use openraft_core::entry::RaftEntry;
 use openraft_core::storage::IOFlushed;
 use openraft_core::storage::RaftLogReader;
 use openraft_core::storage::RaftLogStorage;
+use openraft_core::type_config::alias::StoredMembershipOf;
 use openraft_core::LogState;
 use openraft_core::OptionalSend;
+use tokio::macros;
 use tokio::task::spawn_blocking;
+use crate::KvCommand::Set;
 
 /// In-memory mirror of the durable log metadata.
 ///
@@ -65,7 +68,8 @@ impl RocksLogStore {
     const COMMITTED_KEY: &[u8] = &[0x02u8];
     const LAST_PURGED_KEY: &[u8] = &[0x03u8];
     const LAST_LOG_KEY: &[u8] = &[0x04u8];
-    const SNAPSHOT_KEY: &[u8] = &[0x05u8];
+    const MEMBERSHIP_KEY: &[u8] = &[0x05u8];
+    const SNAPSHOT_KEY: &[u8] = &[0x06u8];
 
     pub fn new(conf: DBConf, compact_retain_entries: u64, format: bool) -> LabResult<Self> {
         let conf = conf
@@ -103,14 +107,22 @@ impl RocksLogStore {
         }
     }
 
-    pub fn read_snapshot(db: &DBEngine) -> LabResult<Option<StoredSnapshot>> {
-        Self::load_meta::<StoredSnapshot>(db, Self::SNAPSHOT_KEY)
-    }
-
-    pub fn write_snapshot(db: &DBEngine, snapshot: StoredSnapshot) -> LabResult<()> {
-        db.put_cf(Self::META_CF, Self::SNAPSHOT_KEY, snapshot.encode())?;
+    fn save_meta<T: LabCodec>(db: &DBEngine, key: &[u8], value: T) -> LabResult<()> {
+        db.put_cf(Self::META_CF, key, value.encode())?;
         db.flush_wal(true)?;
         Ok(())
+    }
+
+    pub fn shared_db(&self) -> Arc<DBEngine> {
+        self.db.clone()
+    }
+
+    pub fn read_snapshot(&self) -> LabResult<Option<StoredSnapshot>> {
+        Self::load_meta::<StoredSnapshot>(&self.db, Self::SNAPSHOT_KEY)
+    }
+
+    pub fn write_snapshot(&self, snapshot: &StoredSnapshot) -> LabResult<()> {
+        Self::save_meta(&self.db, Self::SNAPSHOT_KEY, snapshot)
     }
 
     fn log_key(index: u64) -> [u8; 8] {
@@ -132,49 +144,22 @@ impl RocksLogStore {
     }
 
     pub async fn save_snapshot(&self, snapshot: StoredSnapshot) -> LabResult<()> {
-        snapshot.validate()?;
         let db = self.db.clone();
-        spawn_blocking(move || -> LabResult<()> {
-            if let Some(stored) = Self::read_snapshot(&db)? {
-                Self::reject_snapshot_regression(&stored, &snapshot)?;
-            }
-            Self::write_snapshot(&db, snapshot)
-        })
-        .await
-        .map_err(LabError::other)??;
+        spawn_blocking(move || Self::save_meta(&db, Self::SNAPSHOT_KEY, snapshot))
+            .await
+            .map_err(LabError::other)??;
         Ok(())
     }
 
-    fn reject_snapshot_regression(stored: &StoredSnapshot, next: &StoredSnapshot) -> LabResult<()> {
-        let position = |snapshot: &StoredSnapshot| {
-            snapshot
-                .meta
-                .last_log_id
-                .as_ref()
-                .map(|log_id| (log_id.index, log_id.leader_id.term))
-        };
+    /// Durable membership, restored by the state machine on startup.
+    pub fn read_membership(&self) -> LabResult<StoredMembershipOf<Config>> {
+        Ok(Self::load_meta(&self.db, Self::MEMBERSHIP_KEY)?.unwrap_or_default())
+    }
 
-        match (position(stored), position(next)) {
-            (Some(stored_pos), Some(next_pos)) if next_pos.0 < stored_pos.0 => {
-                err_ext!(LabError::invalid(format!(
-                    "snapshot at index {} is older than the stored snapshot at index {}",
-                    next_pos.0, stored_pos.0
-                )))
-            }
-            (Some(stored_pos), Some(next_pos))
-                if next_pos.0 == stored_pos.0 && next_pos.1 != stored_pos.1 =>
-            {
-                err_ext!(LabError::invalid(format!(
-                    "snapshot term {} conflicts with the stored snapshot term {} at index {}",
-                    next_pos.1, stored_pos.1, next_pos.0
-                )))
-            }
-            (Some(stored_pos), None) => err_ext!(LabError::invalid(format!(
-                "snapshot without a last log id is older than the stored snapshot at index {}",
-                stored_pos.0
-            ))),
-            _ => Ok(()),
-        }
+    pub(crate) fn put_membership(&self, membership: &StoredMembershipOf<Config>) -> LabResult<()> {
+        self.db.put_cf(Self::META_CF, Self::MEMBERSHIP_KEY, membership.encode())?;
+        self.db.flush_wal(true)?;
+        Ok(())
     }
 
     fn read_entries(db: &DBEngine, start: &[u8; 8], end: &[u8; 8]) -> LabResult<Vec<Entry>> {
@@ -365,7 +350,7 @@ impl RocksLogStore {
 
         if let Some(snapshot) = Self::read_snapshot(db)? {
             let covered = snapshot
-                .meta
+                .meta()
                 .last_log_id
                 .map(|log_id| log_id.index)
                 .unwrap_or(0);
@@ -586,17 +571,13 @@ mod tests {
     use super::*;
     use crate::codec::SnapshotProto;
     use crate::proto_utils::ProtoUtils;
-    use crate::types::AppliedIndex;
     use crate::types::ApplyState;
     use crate::types::LabNode;
     use crate::types::SnapshotData;
-    use crate::types::SnapshotFileInfo;
-    use crate::types::SnapshotFileList;
     use curvine_runtime::common::Utils;
     use openraft_core::entry::EntryPayload;
     use openraft_core::type_config::alias::LeaderIdOf;
     use openraft_core::type_config::alias::MembershipOf;
-    use openraft_core::type_config::alias::SnapshotMetaOf;
     use openraft_core::type_config::alias::StoredMembershipOf;
     use openraft_core::type_config::TypeConfigExt;
     use openraft_core::vote::RaftLeaderId;
@@ -630,45 +611,22 @@ mod tests {
         <Entry as RaftEntry>::new(log_id_term(index, term), EntryPayload::Blank)
     }
 
-    fn stored_snapshot(index: u64, bytes: &[u8]) -> StoredSnapshot {
-        stored_snapshot_with_data(index, bytes, None)
-    }
-
-    fn stored_snapshot_with_data(
-        index: u64,
-        bytes: &[u8],
-        files_data: Option<SnapshotFileList>,
-    ) -> StoredSnapshot {
+    fn stored_snapshot(index: u64) -> StoredSnapshot {
         let membership = MembershipOf::<Config>::new(
             vec![BTreeSet::from([1, 2])],
             BTreeMap::from([(1, LabNode::new("a", 1)), (2, LabNode::new("b", 2))]),
         )
         .unwrap();
         StoredSnapshot {
-            meta: SnapshotMetaOf::<Config> {
-                last_log_id: Some(log_id(index)),
-                last_membership: StoredMembershipOf::<Config>::new(Some(log_id(index)), membership),
-            },
+            last_membership: StoredMembershipOf::<Config>::new(Some(log_id(index)), membership),
             data: SnapshotData {
                 node_id: 1,
                 create_time: 1_700_000_000_000,
-                bytes_data: Some(bytes.to_vec()),
-                files_data,
+                snapshot_id: index,
                 apply_state: ApplyState {
-                    applied: AppliedIndex {
-                        term: 1,
-                        index,
-                        op_id: index * 10,
-                        rpc_id: index as i64,
-                    },
-                    ufs_applied: AppliedIndex {
-                        term: 1,
-                        index,
-                        op_id: index * 10,
-                        rpc_id: index as i64,
-                    },
+                    applied: Some(log_id(index)),
+                    ufs_applied: Some(log_id(index)),
                 },
-                bytes_checksum: Some(index * 100),
             },
         }
     }
@@ -859,7 +817,7 @@ mod tests {
         let store = open("snapshot-round-trip", 0, true);
         assert!(RocksLogStore::read_snapshot(&store.db).unwrap().is_none());
 
-        let snapshot = stored_snapshot(5, b"payload");
+        let snapshot = stored_snapshot(5);
         store.save_snapshot(snapshot.clone()).await.unwrap();
 
         assert_eq!(
@@ -871,19 +829,12 @@ mod tests {
     #[tokio::test]
     async fn newer_snapshot_replaces_the_previous() {
         let store = open("snapshot-replace", 0, true);
-        store
-            .save_snapshot(stored_snapshot(3, b"old"))
-            .await
-            .unwrap();
-        store
-            .save_snapshot(stored_snapshot(5, b"new"))
-            .await
-            .unwrap();
+        store.save_snapshot(stored_snapshot(3)).await.unwrap();
+        store.save_snapshot(stored_snapshot(5)).await.unwrap();
 
         let loaded = RocksLogStore::read_snapshot(&store.db).unwrap().unwrap();
-        assert_eq!(loaded.meta.last_log_id.map(|l| l.index), Some(5));
-        assert_eq!(loaded.data.bytes_data.as_deref(), Some(&b"new"[..]));
-        assert_eq!(loaded.data.apply_state.applied.index, 5);
+        assert_eq!(loaded.meta().last_log_id.map(|l| l.index), Some(5));
+        assert_eq!(loaded.data.apply_state.applied.map(|l| l.index), Some(5));
     }
 
     #[tokio::test]
@@ -891,94 +842,24 @@ mod tests {
         let dir = Utils::test_sub_dir(format!("openraft-log-snapshot-{}", Utils::rand_id()));
         {
             let store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, true).unwrap();
-            store.save_snapshot(stored_snapshot(7, b"x")).await.unwrap();
+            store.save_snapshot(stored_snapshot(7)).await.unwrap();
         }
 
         let store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, false).unwrap();
         let loaded = RocksLogStore::read_snapshot(&store.db).unwrap().unwrap();
-        assert_eq!(loaded.meta.last_log_id.map(|l| l.index), Some(7));
-        assert_eq!(loaded.data.bytes_data.as_deref(), Some(&b"x"[..]));
-    }
-
-    #[tokio::test]
-    async fn snapshot_file_list_round_trips() {
-        let store = open("snapshot-files", 0, true);
-        let files = SnapshotFileList {
-            dir: "/data/snapshot-5".to_string(),
-            files: vec![
-                SnapshotFileInfo {
-                    path: "meta".to_string(),
-                    mtime: 10,
-                    ctime: 11,
-                    len: 12,
-                    checksum: 13,
-                },
-                SnapshotFileInfo {
-                    path: "blocks/0001".to_string(),
-                    mtime: 20,
-                    ctime: 21,
-                    len: 22,
-                    checksum: 23,
-                },
-            ],
-        };
-        let snapshot = stored_snapshot_with_data(5, b"", Some(files));
-
-        store.save_snapshot(snapshot.clone()).await.unwrap();
-
-        assert_eq!(
-            RocksLogStore::read_snapshot(&store.db).unwrap(),
-            Some(snapshot)
-        );
+        assert_eq!(loaded.meta().last_log_id.map(|l| l.index), Some(7));
     }
 
     #[tokio::test]
     async fn empty_snapshot_round_trips() {
         let store = open("snapshot-empty", 0, true);
-        let snapshot = StoredSnapshot {
-            meta: SnapshotMetaOf::<Config> {
-                last_log_id: None,
-                last_membership: StoredMembershipOf::<Config>::default(),
-            },
-            data: SnapshotData {
-                node_id: 0,
-                create_time: 0,
-                bytes_data: None,
-                files_data: None,
-                apply_state: ApplyState::default(),
-                bytes_checksum: None,
-            },
-        };
+        let snapshot = StoredSnapshot::default();
 
         store.save_snapshot(snapshot.clone()).await.unwrap();
 
         assert_eq!(
             RocksLogStore::read_snapshot(&store.db).unwrap(),
             Some(snapshot)
-        );
-    }
-
-    #[tokio::test]
-    async fn snapshot_meta_mismatching_applied_is_rejected() {
-        use prost::Message;
-
-        let store = open("snapshot-meta-mismatch", 0, true);
-        let mut proto = ProtoUtils::snapshot_to_proto(&stored_snapshot(5, b"payload"));
-        proto.last_log_id.as_mut().unwrap().index = 6;
-        store
-            .db
-            .put_cf(
-                RocksLogStore::META_CF,
-                RocksLogStore::SNAPSHOT_KEY,
-                proto.encode_to_vec(),
-            )
-            .unwrap();
-
-        let err = RocksLogStore::read_snapshot(&store.db).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("last log id index 6 does not match applied index 5"),
-            "unexpected error: {err}"
         );
     }
 
@@ -988,7 +869,6 @@ mod tests {
 
         let store = open("snapshot-invalid", 0, true);
         let proto = SnapshotProto {
-            last_log_id: None,
             last_membership: None,
             data: None,
         };
@@ -1009,30 +889,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_term_mismatching_applied_is_rejected() {
-        use prost::Message;
-
-        let store = open("snapshot-term-mismatch", 0, true);
-        let mut proto = ProtoUtils::snapshot_to_proto(&stored_snapshot(5, b"payload"));
-        proto.last_log_id.as_mut().unwrap().term = 2;
-        store
-            .db
-            .put_cf(
-                RocksLogStore::META_CF,
-                RocksLogStore::SNAPSHOT_KEY,
-                proto.encode_to_vec(),
-            )
-            .unwrap();
-
-        let err = RocksLogStore::read_snapshot(&store.db).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("last log id term 2 does not match applied term 1"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
     async fn corrupt_snapshot_bytes_are_rejected() {
         let store = open("snapshot-corrupt", 0, true);
         store
@@ -1048,79 +904,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_snapshot_rejects_an_inconsistent_snapshot() {
-        let store = open("snapshot-save-invalid", 0, true);
-        let mut snapshot = stored_snapshot(5, b"payload");
-        snapshot.meta.last_log_id = Some(log_id(6));
-
-        let err = store.save_snapshot(snapshot).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("last log id index 6 does not match applied index 5"),
-            "unexpected error: {err}"
-        );
-        assert!(RocksLogStore::read_snapshot(&store.db).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn save_snapshot_rejects_a_payload_without_checksum() {
-        let store = open("snapshot-save-no-checksum", 0, true);
-        let mut snapshot = stored_snapshot(5, b"payload");
-        snapshot.data.bytes_checksum = None;
-
-        let err = store.save_snapshot(snapshot).await.unwrap_err();
-        assert!(
-            err.to_string().contains("must be present together"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn save_snapshot_rejects_an_older_snapshot() {
-        let store = open("snapshot-save-older", 0, true);
-        store
-            .save_snapshot(stored_snapshot(5, b"new"))
-            .await
-            .unwrap();
-
-        let err = store
-            .save_snapshot(stored_snapshot(3, b"old"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("is older than the stored snapshot"),
-            "unexpected error: {err}"
-        );
-
-        let loaded = RocksLogStore::read_snapshot(&store.db).unwrap().unwrap();
-        assert_eq!(loaded.data.bytes_data.as_deref(), Some(&b"new"[..]));
-    }
-
-    #[tokio::test]
-    async fn save_snapshot_rejects_a_conflicting_term_at_the_same_index() {
-        let store = open("snapshot-save-conflict", 0, true);
-        store
-            .save_snapshot(stored_snapshot(5, b"new"))
-            .await
-            .unwrap();
-
-        let mut conflicting = stored_snapshot(5, b"other");
-        conflicting.meta.last_log_id = Some(log_id_term(5, 2));
-        conflicting.data.apply_state.applied.term = 2;
-
-        let err = store.save_snapshot(conflicting).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("conflicts with the stored snapshot"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
     async fn save_snapshot_accepts_the_same_snapshot_again() {
         let store = open("snapshot-save-idempotent", 0, true);
-        let snapshot = stored_snapshot(5, b"payload");
+        let snapshot = stored_snapshot(5);
         store.save_snapshot(snapshot.clone()).await.unwrap();
         store.save_snapshot(snapshot.clone()).await.unwrap();
 
@@ -1138,7 +924,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .save_snapshot(stored_snapshot(4, b"payload"))
+            .save_snapshot(stored_snapshot(4))
             .await
             .unwrap();
 

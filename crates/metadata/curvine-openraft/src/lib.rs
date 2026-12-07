@@ -20,6 +20,9 @@ pub use lab_error::LabError;
 mod log;
 pub use log::RocksLogStore;
 
+mod state_machine;
+pub use state_machine::{KvCommand, RocksSnapshotBuilder, RocksStateMachine};
+
 mod codec;
 
 mod types;

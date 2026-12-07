@@ -14,22 +14,21 @@
 
 use std::fmt;
 
-use curvine_core_error::err_ext;
 use openraft_core::type_config::alias::SnapshotMetaOf;
+use openraft_core::type_config::alias::StoredMembershipOf;
 use serde::Deserialize;
 use serde::Serialize;
-
-use crate::LabError;
-use crate::LabResult;
+use curvine_runtime::common::LocalTime;
+use crate::LogId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabNode {
     pub hostname: String,
-    pub port: u16,
+    pub port: u32,
 }
 
 impl LabNode {
-    pub fn new(hostname: impl Into<String>, port: u16) -> Self {
+    pub fn new(hostname: impl Into<String>, port: u32) -> Self {
         Self {
             hostname: hostname.into(),
             port,
@@ -77,21 +76,13 @@ pub enum LabResponse {
     Rejected(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AppliedIndex {
-    pub term: u64,
-    pub index: u64,
-    pub op_id: u64,
-    pub rpc_id: i64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApplyState {
-    pub applied: AppliedIndex,
-    pub ufs_applied: AppliedIndex,
+    pub applied: Option<LogId>,
+    pub ufs_applied: Option<LogId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SnapshotFileInfo {
     pub path: String,
     pub mtime: u64,
@@ -100,59 +91,43 @@ pub struct SnapshotFileInfo {
     pub checksum: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SnapshotFileList {
     pub dir: String,
     pub files: Vec<SnapshotFileInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SnapshotData {
     pub node_id: u64,
     pub create_time: u64,
-    pub bytes_data: Option<Vec<u8>>,
-    pub files_data: Option<SnapshotFileList>,
+    pub files_data: SnapshotFileList,
     pub apply_state: ApplyState,
-    pub bytes_checksum: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl SnapshotData {
+    pub fn with_dir(node_id: u64, dir: String, apply_state: ApplyState) -> Self {
+        Self {
+            node_id,
+            create_time: LocalTime::mills(),
+            files_data: SnapshotFileList { dir, files: vec![] },
+            apply_state,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StoredSnapshot {
-    pub meta: SnapshotMetaOf<LabTypeConfig>,
+    pub last_membership: StoredMembershipOf<LabTypeConfig>,
     pub data: SnapshotData,
 }
 
 impl StoredSnapshot {
-    pub fn validate(&self) -> LabResult<()> {
-        let applied = &self.data.apply_state.applied;
-
-        match &self.meta.last_log_id {
-            Some(last_log_id) if last_log_id.index != applied.index => {
-                err_ext!(LabError::invalid(format!(
-                    "snapshot last log id index {} does not match applied index {}",
-                    last_log_id.index, applied.index
-                )))
-            }
-            Some(last_log_id) if last_log_id.leader_id.term != applied.term => {
-                err_ext!(LabError::invalid(format!(
-                    "snapshot last log id term {} does not match applied term {}",
-                    last_log_id.leader_id.term, applied.term
-                )))
-            }
-            None if applied.index != 0 => err_ext!(LabError::invalid(format!(
-                "snapshot has no last log id but applied index is {}",
-                applied.index
-            ))),
-            _ => Ok(()),
-        }?;
-
-        if self.data.bytes_data.is_some() != self.data.bytes_checksum.is_some() {
-            return err_ext!(LabError::invalid(
-                "snapshot bytes data and bytes checksum must be present together",
-            ));
+    pub fn meta(&self) -> SnapshotMetaOf<LabTypeConfig> {
+        SnapshotMetaOf {
+            last_log_id: self.data.apply_state.applied.clone(),
+            last_membership: self.last_membership.clone(),
         }
-
-        Ok(())
     }
 }
 

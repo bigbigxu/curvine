@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use openraft_core::type_config::alias::LeaderIdOf;
-use openraft_core::vote::RaftLeaderId;
+use openraft_core::type_config::alias::StoredMembershipOf;
 use openraft_core::vote::RaftVote;
 use prost::Message;
 
 use crate::proto_utils::ProtoUtils;
-use crate::{Config, Entry, LabResult, LogId, StoredSnapshot, Vote};
+use crate::{Config, Entry, LabError, LabResult, LogId, StoredSnapshot, Vote};
 
 include!(concat!(env!("OUT_DIR"), "/protos/openraft_lab.rs"));
 
@@ -35,15 +34,14 @@ impl LabCodec for LogId {
 
     fn decode(bytes: &[u8]) -> LabResult<Self> {
         let proto = LogIdProto::decode(bytes)?;
-        Ok(ProtoUtils::log_id_from_proto(proto))
+        ProtoUtils::log_id_from_proto(proto)
     }
 }
 
 impl LabCodec for Vote {
     fn encode(&self) -> Vec<u8> {
         VoteProto {
-            term: self.leader_id.term,
-            node_id: self.leader_id.node_id,
+            leader_id: Some(ProtoUtils::leader_id_to_proto(&self.leader_id)),
             committed: self.committed,
         }
         .encode_to_vec()
@@ -51,8 +49,11 @@ impl LabCodec for Vote {
 
     fn decode(bytes: &[u8]) -> LabResult<Self> {
         let proto = VoteProto::decode(bytes)?;
+        let leader_id = proto
+            .leader_id
+            .ok_or_else(|| LabError::invalid("vote has no leader id"))?;
         Ok(<Vote as RaftVote>::from_leader_id(
-            <LeaderIdOf<Config> as RaftLeaderId>::new(proto.term, proto.node_id),
+            ProtoUtils::leader_id_from_proto(leader_id),
             proto.committed,
         ))
     }
@@ -76,5 +77,15 @@ impl LabCodec for StoredSnapshot {
 
     fn decode(bytes: &[u8]) -> LabResult<Self> {
         ProtoUtils::snapshot_from_proto(SnapshotProto::decode(bytes)?)
+    }
+}
+
+impl LabCodec for StoredMembershipOf<Config> {
+    fn encode(&self) -> Vec<u8> {
+        ProtoUtils::stored_membership_to_proto(self).encode_to_vec()
+    }
+
+    fn decode(bytes: &[u8]) -> LabResult<Self> {
+        ProtoUtils::stored_membership_from_proto(StoredMembershipProto::decode(bytes)?)
     }
 }

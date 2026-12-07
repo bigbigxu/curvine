@@ -2640,6 +2640,7 @@ dependencies = [
  "curvine-core-error",
  "curvine-rocksdb",
  "curvine-runtime",
+ "futures",
  "openraft",
  "prost 0.11.9",
  "prost-build 0.11.9",

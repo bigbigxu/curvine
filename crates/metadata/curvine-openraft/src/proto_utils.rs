@@ -20,41 +20,49 @@ use openraft_core::entry::RaftEntry;
 use openraft_core::type_config::alias::LeaderIdOf;
 use openraft_core::type_config::alias::MembershipOf;
 use openraft_core::type_config::alias::PayloadOf;
-use openraft_core::type_config::alias::SnapshotMetaOf;
 use openraft_core::type_config::alias::StoredMembershipOf;
 use openraft_core::vote::RaftLeaderId;
 
 use crate::codec::{
-    AppliedIndexProto, ApplyStateProto, EntryPayloadProto, EntryProto, LogIdProto,
-    MembershipConfig, MembershipNode, MembershipProto, SnapshotDataProto, SnapshotFileInfoProto,
-    SnapshotFileListProto, SnapshotProto, StoredMembershipProto,
+    ApplyStateProto, EntryPayloadProto, EntryProto, LeaderIdProto, LogIdProto, MembershipConfig,
+    MembershipNode, MembershipProto, SnapshotDataProto, SnapshotProto, StoredMembershipProto,
 };
-use crate::types::AppliedIndex;
 use crate::types::ApplyState;
 use crate::types::LabCommand;
 use crate::types::LabNode;
 use crate::types::SnapshotData;
-use crate::types::SnapshotFileInfo;
-use crate::types::SnapshotFileList;
 use crate::types::StoredSnapshot;
 use crate::{Config, Entry, LabError, LabResult, LogId};
 
 pub struct ProtoUtils;
 
 impl ProtoUtils {
+    pub fn leader_id_to_proto(leader_id: &LeaderIdOf<Config>) -> LeaderIdProto {
+        LeaderIdProto {
+            term: leader_id.term,
+            node_id: leader_id.node_id,
+        }
+    }
+
+    pub fn leader_id_from_proto(proto: LeaderIdProto) -> LeaderIdOf<Config> {
+        <LeaderIdOf<Config> as RaftLeaderId>::new(proto.term, proto.node_id)
+    }
+
     pub fn log_id_to_proto(log_id: &LogId) -> LogIdProto {
         LogIdProto {
-            term: log_id.leader_id.term,
-            node_id: log_id.leader_id.node_id,
+            leader_id: Some(Self::leader_id_to_proto(&log_id.leader_id)),
             index: log_id.index,
         }
     }
 
-    pub fn log_id_from_proto(proto: LogIdProto) -> LogId {
-        LogId::new(
-            <LeaderIdOf<Config> as RaftLeaderId>::new(proto.term, proto.node_id),
+    pub fn log_id_from_proto(proto: LogIdProto) -> LabResult<LogId> {
+        let leader_id = proto
+            .leader_id
+            .ok_or_else(|| LabError::invalid("log id has no leader id"))?;
+        Ok(LogId::new(
+            Self::leader_id_from_proto(leader_id),
             proto.index,
-        )
+        ))
     }
 
     pub fn entry_to_proto(entry: &Entry) -> EntryProto {
@@ -82,7 +90,7 @@ impl ProtoUtils {
         let log_id = proto
             .log_id
             .ok_or_else(|| LabError::invalid("entry has no log id"))?;
-        let log_id = Self::log_id_from_proto(log_id);
+        let log_id = Self::log_id_from_proto(log_id)?;
 
         let payload_kind = EntryPayloadProto::from_i32(proto.payload_kind).ok_or_else(|| {
             LabError::invalid(format!(
@@ -135,7 +143,7 @@ impl ProtoUtils {
             .map(|(node_id, node)| MembershipNode {
                 node_id: *node_id,
                 hostname: node.hostname.clone(),
-                port: node.port as u32,
+                port: node.port,
             })
             .collect();
 
@@ -149,16 +157,16 @@ impl ProtoUtils {
             .map(|config| config.node_ids.into_iter().collect())
             .collect();
 
-        let nodes: BTreeMap<u64, LabNode> = proto
-            .nodes
-            .into_iter()
-            .map(|node| {
-                let port = u16::try_from(node.port).map_err(|_| {
-                    LabError::invalid(format!("node port out of range: {}", node.port))
-                })?;
-                Ok((node.node_id, LabNode::new(node.hostname, port)))
-            })
-            .collect::<LabResult<_>>()?;
+        let mut nodes: BTreeMap<u64, LabNode> = BTreeMap::new();
+        for node in proto.nodes {
+            if nodes.contains_key(&node.node_id) {
+                return Err(LabError::invalid(format!(
+                    "duplicate membership node id: {}",
+                    node.node_id
+                )));
+            }
+            nodes.insert(node.node_id, LabNode::new(node.hostname, node.port));
+        }
 
         MembershipOf::<Config>::new(configs, nodes)
             .map_err(|e| LabError::invalid(format!("invalid membership: {e:?}")))
@@ -176,7 +184,7 @@ impl ProtoUtils {
     pub fn stored_membership_from_proto(
         proto: StoredMembershipProto,
     ) -> LabResult<StoredMembershipOf<Config>> {
-        let log_id = proto.log_id.map(Self::log_id_from_proto);
+        let log_id = proto.log_id.map(Self::log_id_from_proto).transpose()?;
         let membership = proto
             .membership
             .ok_or_else(|| LabError::invalid("stored membership has no membership"))?;
@@ -184,89 +192,26 @@ impl ProtoUtils {
         Ok(StoredMembershipOf::<Config>::new(log_id, membership))
     }
 
-    pub fn applied_index_to_proto(applied: &AppliedIndex) -> AppliedIndexProto {
-        AppliedIndexProto {
-            term: applied.term,
-            index: applied.index,
-            op_id: applied.op_id,
-            rpc_id: applied.rpc_id,
-        }
-    }
-
-    pub fn applied_index_from_proto(proto: AppliedIndexProto) -> AppliedIndex {
-        AppliedIndex {
-            term: proto.term,
-            index: proto.index,
-            op_id: proto.op_id,
-            rpc_id: proto.rpc_id,
-        }
-    }
-
     pub fn apply_state_to_proto(apply_state: &ApplyState) -> ApplyStateProto {
         ApplyStateProto {
-            applied: Some(Self::applied_index_to_proto(&apply_state.applied)),
-            ufs_applied: Some(Self::applied_index_to_proto(&apply_state.ufs_applied)),
+            applied: apply_state.applied.as_ref().map(Self::log_id_to_proto),
+            ufs_applied: apply_state.ufs_applied.as_ref().map(Self::log_id_to_proto),
         }
     }
 
     pub fn apply_state_from_proto(proto: ApplyStateProto) -> LabResult<ApplyState> {
-        let applied = proto
-            .applied
-            .ok_or_else(|| LabError::invalid("apply state has no applied index"))?;
-        let ufs_applied = proto
-            .ufs_applied
-            .ok_or_else(|| LabError::invalid("apply state has no ufs applied index"))?;
         Ok(ApplyState {
-            applied: Self::applied_index_from_proto(applied),
-            ufs_applied: Self::applied_index_from_proto(ufs_applied),
+            applied: proto.applied.map(Self::log_id_from_proto).transpose()?,
+            ufs_applied: proto.ufs_applied.map(Self::log_id_from_proto).transpose()?,
         })
-    }
-
-    pub fn snapshot_file_list_to_proto(list: &SnapshotFileList) -> SnapshotFileListProto {
-        SnapshotFileListProto {
-            dir: list.dir.clone(),
-            files: list
-                .files
-                .iter()
-                .map(|file| SnapshotFileInfoProto {
-                    path: file.path.clone(),
-                    mtime: file.mtime,
-                    ctime: file.ctime,
-                    len: file.len,
-                    checksum: file.checksum,
-                })
-                .collect(),
-        }
-    }
-
-    pub fn snapshot_file_list_from_proto(proto: SnapshotFileListProto) -> SnapshotFileList {
-        SnapshotFileList {
-            dir: proto.dir,
-            files: proto
-                .files
-                .into_iter()
-                .map(|file| SnapshotFileInfo {
-                    path: file.path,
-                    mtime: file.mtime,
-                    ctime: file.ctime,
-                    len: file.len,
-                    checksum: file.checksum,
-                })
-                .collect(),
-        }
     }
 
     pub fn snapshot_data_to_proto(data: &SnapshotData) -> SnapshotDataProto {
         SnapshotDataProto {
             node_id: data.node_id,
             create_time: data.create_time,
-            bytes_data: data.bytes_data.clone(),
-            files_data: data
-                .files_data
-                .as_ref()
-                .map(Self::snapshot_file_list_to_proto),
+            snapshot_id: data.snapshot_id,
             apply_state: Some(Self::apply_state_to_proto(&data.apply_state)),
-            bytes_checksum: data.bytes_checksum,
         }
     }
 
@@ -277,22 +222,15 @@ impl ProtoUtils {
         Ok(SnapshotData {
             node_id: proto.node_id,
             create_time: proto.create_time,
-            bytes_data: proto.bytes_data,
-            files_data: proto.files_data.map(Self::snapshot_file_list_from_proto),
+            snapshot_id: proto.snapshot_id,
             apply_state: Self::apply_state_from_proto(apply_state)?,
-            bytes_checksum: proto.bytes_checksum,
         })
     }
 
     pub fn snapshot_to_proto(snapshot: &StoredSnapshot) -> SnapshotProto {
         SnapshotProto {
-            last_log_id: snapshot
-                .meta
-                .last_log_id
-                .as_ref()
-                .map(Self::log_id_to_proto),
             last_membership: Some(Self::stored_membership_to_proto(
-                &snapshot.meta.last_membership,
+                &snapshot.last_membership,
             )),
             data: Some(Self::snapshot_data_to_proto(&snapshot.data)),
         }
@@ -305,15 +243,9 @@ impl ProtoUtils {
         let data = proto
             .data
             .ok_or_else(|| LabError::invalid("snapshot has no data"))?;
-        let meta = SnapshotMetaOf::<Config> {
-            last_log_id: proto.last_log_id.map(Self::log_id_from_proto),
+        Ok(StoredSnapshot {
             last_membership: Self::stored_membership_from_proto(last_membership)?,
-        };
-        let snapshot = StoredSnapshot {
-            meta,
             data: Self::snapshot_data_from_proto(data)?,
-        };
-        snapshot.validate()?;
-        Ok(snapshot)
+        })
     }
 }
