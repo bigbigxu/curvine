@@ -23,12 +23,19 @@ pub use log::{LogStore, RocksLogStore};
 mod state_machine;
 pub use state_machine::{KvCommand, RocksSnapshotBuilder, RocksStateMachine};
 
+mod network;
+pub use network::{LabNetwork, LabNetworkClient};
+
+mod raft_node;
+pub use raft_node::RaftNode;
+
 mod codec;
 
 mod types;
 pub use types::*;
 
 mod proto_utils;
+
 pub use proto_utils::ProtoUtils;
 
 pub type LabResult<T> = Result<T, LabError>;
@@ -38,3 +45,6 @@ pub type Config = LabTypeConfig;
 pub type Entry = EntryOf<Config>;
 pub type LogId = LogIdOf<Config>;
 pub type Vote = VoteOf<Config>;
+
+pub type LibRaft<SM> = openraft_core::Raft<Config, SM>;
+pub type LabRaft = LibRaft<RocksStateMachine>;

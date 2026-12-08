@@ -37,4 +37,8 @@ pub trait LogStore: RaftLogReader<Config> + RaftLogStorage<Config> + Clone {
     fn read_snapshots(
         &self,
     ) -> impl Future<Output = LabResult<Vec<StoredSnapshot>>> + OptionalSend;
+
+    fn wait_idle(&self) -> impl Future<Output = ()> + OptionalSend {
+        async {}
+    }
 }

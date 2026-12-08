@@ -588,6 +588,10 @@ impl LogStore for RocksLogStore {
             .await
             .map_err(LabError::other)?
     }
+
+    async fn wait_idle(&self) {
+       
+    }
 }
 
 #[cfg(test)]

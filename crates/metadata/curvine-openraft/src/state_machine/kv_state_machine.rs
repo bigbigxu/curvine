@@ -29,7 +29,7 @@ use tokio::task::spawn_blocking;
 
 use crate::state_machine::KvCommand;
 use crate::types::{ApplyState, LabResponse, SnapshotData, StoredSnapshot};
-use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, RocksLogStore};
+use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, LogStore, RocksLogStore};
 
 pub struct RocksStateMachine {
     db: Arc<DBEngine>,
@@ -137,10 +137,7 @@ impl RocksStateMachine {
     }
 
     async fn current_snapshot_index(&self) -> LabResult<u64> {
-        let log_store = self.log_store.clone();
-        let stored = spawn_blocking(move || log_store.read_snapshot())
-            .await
-            .map_err(LabError::other)??;
+        let stored = self.log_store.latest_snapshot().await?;
         Ok(match stored {
             Some(stored) if Self::checkpoint_is_live(&stored.data.files_data.dir) => stored
                 .meta()
@@ -168,7 +165,7 @@ impl RocksStateMachine {
         Ok(checkpoint)
     }
 
-    fn install_snapshot0(
+    async fn install_snapshot0(
         &mut self,
         meta: &SnapshotMetaOf<Config>,
         data: SnapshotData,
@@ -187,10 +184,12 @@ impl RocksStateMachine {
         let mut stored = data;
         stored.files_data.dir = staged.clone();
 
-        self.log_store.save_snapshot(&StoredSnapshot {
-            last_membership: meta.last_membership.clone(),
-            data: stored,
-        })?;
+        self.log_store
+            .save_snapshot(&StoredSnapshot {
+                last_membership: meta.last_membership.clone(),
+                data: stored,
+            })
+            .await?;
 
         let db = Arc::get_mut(&mut self.db).ok_or_else(|| {
             LabError::invalid("state machine db is shared; cannot restore in place")
@@ -242,6 +241,17 @@ impl RaftStateMachine<Config> for RocksStateMachine {
         Ok(())
     }
 
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<RocksSnapshotBuilder> {
+        if !force {
+            let applied = self.applied?;
+            let covered = self.current_snapshot_index().await.unwrap_or(0);
+            if applied.index <= covered {
+                return None;
+            }
+        }
+        Some(self.get_snapshot_builder().await)
+    }
+
     async fn get_snapshot_builder(&mut self) -> RocksSnapshotBuilder {
         let db = self.db.clone();
         let node_id = self.node_id;
@@ -261,23 +271,13 @@ impl RaftStateMachine<Config> for RocksStateMachine {
         }
     }
 
-    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<RocksSnapshotBuilder> {
-        if !force {
-            let applied = self.applied?;
-            let covered = self.current_snapshot_index().await.unwrap_or(0);
-            if applied.index <= covered {
-                return None;
-            }
-        }
-        Some(self.get_snapshot_builder().await)
-    }
-
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Config>,
         snapshot: SnapshotData,
     ) -> IoResult<()> {
         self.install_snapshot0(meta, snapshot)
+            .await
             .map_err(io::Error::other)?;
         Ok(())
     }
@@ -285,10 +285,11 @@ impl RaftStateMachine<Config> for RocksStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> IoResult<Option<SnapshotOf<Config, SnapshotData>>> {
-        let log_store = self.log_store.clone();
-        let stored = spawn_blocking(move || log_store.read_snapshot())
+        let stored = self
+            .log_store
+            .latest_snapshot()
             .await
-            .map_err(io::Error::other)??;
+            .map_err(io::Error::from)?;
 
         let Some(stored) = stored else {
             return Ok(None);
@@ -325,13 +326,10 @@ impl RaftSnapshotBuilder<Config> for RocksSnapshotBuilder {
             .ok_or_else(|| io::Error::other("snapshot builder already consumed"))?;
         let stored = prepared.map_err(io::Error::from)?;
 
-        let log_store = self.log_store.clone();
-        let stored = spawn_blocking(move || -> LabResult<StoredSnapshot> {
-            log_store.save_snapshot(&stored)?;
-            Ok(stored)
-        })
-        .await
-        .map_err(io::Error::other)??;
+        self.log_store
+            .save_snapshot(&stored)
+            .await
+            .map_err(io::Error::from)?;
 
         Ok(Snapshot {
             meta: stored.meta(),

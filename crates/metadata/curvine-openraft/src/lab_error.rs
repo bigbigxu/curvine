@@ -219,6 +219,14 @@ impl From<curvine_rocksdb::Error> for LabError {
     }
 }
 
+/// [`openraft_core::Raft::shutdown`] joins the core task, which fails if that
+/// task panicked or was cancelled.
+impl From<tokio::task::JoinError> for LabError {
+    fn from(value: tokio::task::JoinError) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
 impl From<prost::DecodeError> for LabError {
     fn from(value: prost::DecodeError) -> Self {
         Self::IO(io::Error::new(io::ErrorKind::InvalidData, value))
@@ -391,5 +399,14 @@ mod tests {
     fn should_retry_mirrors_retry_leader() {
         assert!(LabError::from(forward(2)).should_retry());
         assert!(!LabError::from(io::Error::other("disk full")).should_retry());
+    }
+
+    #[tokio::test]
+    async fn join_error_maps_to_io() {
+        let handle = tokio::spawn(async { panic!("core task panicked") });
+        let error = LabError::from(handle.await.unwrap_err());
+
+        assert!(matches!(&error, LabError::IO(_)));
+        assert!(!error.retry_leader());
     }
 }
