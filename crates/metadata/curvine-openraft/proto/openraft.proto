@@ -92,3 +92,72 @@ message KvCommandProto {
     bytes key = 2;
     bytes value = 3;
 }
+
+message SnapshotMetaProto {
+    LogIdProto last_log_id = 1;
+    StoredMembershipProto last_membership = 2;
+}
+
+message AppendEntriesRequestProto {
+    VoteProto vote = 1;
+    LogIdProto prev_log_id = 2;
+    repeated EntryProto entries = 3;
+    LogIdProto leader_commit = 4;
+}
+
+message AppendErrorProto {
+    LogIdProto conflict = 1;
+    VoteProto higher_vote = 2;
+}
+
+message AppendEntriesResponseProto {
+    bool success = 1;
+    LogIdProto log_id = 2;
+    AppendErrorProto error = 3;
+}
+
+message VoteRequestProto {
+    VoteProto vote = 1;
+    LogIdProto last_log_id = 2;
+    VoteProto leadership_transfer_from = 3;
+}
+
+message VoteResponseProto {
+    VoteProto vote = 1;
+    bool vote_granted = 2;
+    LogIdProto last_log_id = 3;
+}
+
+message TransferLeaderRequestProto {
+    VoteProto from_leader = 1;
+    uint64 to_node_id = 2;
+    LogIdProto last_log_id = 3;
+}
+
+message TransferLeaderErrorProto {
+    enum Kind {
+        UNKNOWN = 0;
+        VOTE_CHANGED = 1;
+        LOG_NOT_FLUSHED = 2;
+    }
+    Kind kind = 1;
+    VoteProto expected_vote = 2;
+    VoteProto actual_vote = 3;
+    LogIdProto expected_log_id = 4;
+    LogIdProto actual_log_id = 5;
+}
+
+message TransferLeaderResponseProto {
+    bool ok = 1;
+    TransferLeaderErrorProto error = 2;
+}
+
+message SnapshotResponseProto {
+    VoteProto vote = 1;
+}
+
+message FullSnapshotRequestProto {
+    VoteProto vote = 1;
+    SnapshotMetaProto meta = 2;
+    SnapshotDataProto snapshot = 3;
+}

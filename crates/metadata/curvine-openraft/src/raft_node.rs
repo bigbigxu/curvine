@@ -21,7 +21,7 @@ use openraft_core::network::NetSnapshot;
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::{Config as RaftConfig, OptionalSend, RaftMetrics, RaftNetworkFactory};
 
-use crate::{Config, KvCommand, LabNode, LabResponse, LabResult, LibRaft, LogStore};
+use crate::{Config, KvCommand, LabNode, LabResponse, LabResult, LabRaft, LogStore};
 
 /// A Raft node assembled from a log store, a state machine and a network.
 ///
@@ -32,7 +32,7 @@ where
     SM: RaftStateMachine<Config>,
 {
     id: u64,
-    raft: LibRaft<SM>,
+    raft: LabRaft<SM>,
     log_store: LS,
 }
 
@@ -52,7 +52,7 @@ where
         N: RaftNetworkFactory<Config>,
         N::Network: NetSnapshot<Config, SnapshotData = SM::SnapshotData>,
     {
-        let raft = LibRaft::build(id, Arc::new(conf), network, log_store.clone(), sm)
+        let raft = LabRaft::build(id, Arc::new(conf), network, log_store.clone(), sm)
             .await?;
         Ok(Self {
             id,
@@ -65,7 +65,7 @@ where
         self.id
     }
 
-    pub fn raft(&self) -> &LibRaft<SM> {
+    pub fn raft(&self) -> &LabRaft<SM> {
         &self.raft
     }
 
@@ -86,6 +86,12 @@ where
     pub async fn initialize(&self, members: BTreeMap<u64, LabNode>) -> LabResult<()> {
         self.raft.initialize(members).await?;
         Ok(())
+    }
+
+    /// Submit one replicated command and wait until it is applied.
+    pub async fn write(&self, command: KvCommand) -> LabResult<LabResponse> {
+        let response = self.raft.client_write(command.encode()).await?;
+        Ok(response.data)
     }
 
     pub fn metrics(&self) -> RaftMetrics<Config> {

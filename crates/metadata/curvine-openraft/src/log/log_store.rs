@@ -20,13 +20,11 @@ use openraft_core::RaftLogReader;
 
 use crate::{Config, LabResult, StoredSnapshot};
 
-
 pub trait LogStore: RaftLogReader<Config> + RaftLogStorage<Config> + Clone {
     fn save_snapshot(
         &self,
         snapshot: &StoredSnapshot,
     ) -> impl Future<Output = LabResult<()>> + OptionalSend;
-
 
     fn latest_snapshot(
         &self,
@@ -34,9 +32,8 @@ pub trait LogStore: RaftLogReader<Config> + RaftLogStorage<Config> + Clone {
         async move { Ok(self.read_snapshots().await?.pop()) }
     }
 
-    fn read_snapshots(
-        &self,
-    ) -> impl Future<Output = LabResult<Vec<StoredSnapshot>>> + OptionalSend;
+    fn read_snapshots(&self)
+        -> impl Future<Output = LabResult<Vec<StoredSnapshot>>> + OptionalSend;
 
     fn wait_idle(&self) -> impl Future<Output = ()> + OptionalSend {
         async {}

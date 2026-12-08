@@ -11,10 +11,14 @@ publish = false
 [dependencies]
 openraft-core = { package = "openraft", version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 curvine-core-error = { workspace = true }
+curvine-io = { workspace = true }
+curvine-net = { workspace = true }
+curvine-rpc = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-rocksdb = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+log = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

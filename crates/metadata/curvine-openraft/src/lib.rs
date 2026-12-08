@@ -26,6 +26,9 @@ pub use state_machine::{KvCommand, RocksSnapshotBuilder, RocksStateMachine};
 mod network;
 pub use network::{LabNetwork, LabNetworkClient};
 
+mod rpc;
+pub use rpc::{RaftServer, RpcNetwork, RpcNetworkClient};
+
 mod raft_node;
 pub use raft_node::RaftNode;
 
@@ -46,5 +49,4 @@ pub type Entry = EntryOf<Config>;
 pub type LogId = LogIdOf<Config>;
 pub type Vote = VoteOf<Config>;
 
-pub type LibRaft<SM> = openraft_core::Raft<Config, SM>;
-pub type LabRaft = LibRaft<RocksStateMachine>;
+pub type LabRaft<SM> = openraft_core::Raft<Config, SM>;

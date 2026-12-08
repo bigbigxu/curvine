@@ -12,80 +12,200 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use openraft_core::type_config::alias::StoredMembershipOf;
-use openraft_core::vote::RaftVote;
+use bytes::BytesMut;
+use openraft_core::raft::{
+    AppendEntriesRequest, SnapshotResponse, StreamAppendResult, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft_core::type_config::alias::{SnapshotOf, StoredMembershipOf, VoteOf};
 use prost::Message;
 
 use crate::proto_utils::ProtoUtils;
-use crate::{Config, Entry, LabError, LabResult, LogId, StoredSnapshot, Vote};
+use crate::{Config, Entry, LabResult, LogId, SnapshotData, StoredSnapshot, Vote};
 
 include!(concat!(env!("OUT_DIR"), "/protos/openraft_lab.rs"));
 
 pub trait LabCodec: Sized {
-    fn encode(&self) -> Vec<u8>;
+    type Proto: prost::Message + Default;
 
-    fn decode(bytes: &[u8]) -> LabResult<Self>;
-}
+    fn to_proto(&self) -> Self::Proto;
 
-impl LabCodec for LogId {
-    fn encode(&self) -> Vec<u8> {
-        ProtoUtils::log_id_to_proto(self).encode_to_vec()
+    fn from_proto(proto: Self::Proto) -> LabResult<Self>;
+
+    fn encode(&self) -> LabResult<BytesMut> {
+        let t = self.to_proto();
+        let mut buf = BytesMut::with_capacity(t.encoded_len());
+        t.encode(&mut buf)?;
+        Ok(buf)
     }
 
     fn decode(bytes: &[u8]) -> LabResult<Self> {
-        let proto = LogIdProto::decode(bytes)?;
+        Self::from_proto(Self::Proto::decode(bytes)?)
+    }
+}
+
+impl LabCodec for LogId {
+    type Proto = LogIdProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::log_id_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
         ProtoUtils::log_id_from_proto(proto)
     }
 }
 
 impl LabCodec for Vote {
-    fn encode(&self) -> Vec<u8> {
-        VoteProto {
-            leader_id: Some(ProtoUtils::leader_id_to_proto(&self.leader_id)),
-            committed: self.committed,
-        }
-        .encode_to_vec()
+    type Proto = VoteProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::vote_to_proto(self)
     }
 
-    fn decode(bytes: &[u8]) -> LabResult<Self> {
-        let proto = VoteProto::decode(bytes)?;
-        let leader_id = proto
-            .leader_id
-            .ok_or_else(|| LabError::invalid("vote has no leader id"))?;
-        Ok(<Vote as RaftVote>::from_leader_id(
-            ProtoUtils::leader_id_from_proto(leader_id),
-            proto.committed,
-        ))
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::vote_from_proto(proto)
     }
 }
 
 impl LabCodec for Entry {
-    fn encode(&self) -> Vec<u8> {
-        ProtoUtils::entry_to_proto(self).encode_to_vec()
+    type Proto = EntryProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::entry_to_proto(self)
     }
 
-    fn decode(bytes: &[u8]) -> LabResult<Self> {
-        let proto = EntryProto::decode(bytes)?;
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
         ProtoUtils::entry_from_proto(proto)
     }
 }
 
 impl LabCodec for StoredSnapshot {
-    fn encode(&self) -> Vec<u8> {
-        ProtoUtils::snapshot_to_proto(self).encode_to_vec()
+    type Proto = SnapshotProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::snapshot_to_proto(self)
     }
 
-    fn decode(bytes: &[u8]) -> LabResult<Self> {
-        ProtoUtils::snapshot_from_proto(SnapshotProto::decode(bytes)?)
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::snapshot_from_proto(proto)
     }
 }
 
 impl LabCodec for StoredMembershipOf<Config> {
-    fn encode(&self) -> Vec<u8> {
-        ProtoUtils::stored_membership_to_proto(self).encode_to_vec()
+    type Proto = StoredMembershipProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::stored_membership_to_proto(self)
     }
 
-    fn decode(bytes: &[u8]) -> LabResult<Self> {
-        ProtoUtils::stored_membership_from_proto(StoredMembershipProto::decode(bytes)?)
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::stored_membership_from_proto(proto)
+    }
+}
+
+impl LabCodec for AppendEntriesRequest<Config> {
+    type Proto = AppendEntriesRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::append_entries_request_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::append_entries_request_from_proto(proto)
+    }
+}
+
+impl LabCodec for StreamAppendResult<Config> {
+    type Proto = AppendEntriesResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::append_entries_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::append_entries_response_from_proto(proto)
+    }
+}
+
+impl LabCodec for VoteRequest<Config> {
+    type Proto = VoteRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::vote_request_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::vote_request_from_proto(proto)
+    }
+}
+
+impl LabCodec for VoteResponse<Config> {
+    type Proto = VoteResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::vote_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::vote_response_from_proto(proto)
+    }
+}
+
+impl LabCodec for TransferLeaderRequest<Config> {
+    type Proto = TransferLeaderRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::transfer_leader_request_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::transfer_leader_request_from_proto(proto)
+    }
+}
+
+impl LabCodec for TransferLeaderResponse<Config> {
+    type Proto = TransferLeaderResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::transfer_leader_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::transfer_leader_response_from_proto(proto)
+    }
+}
+
+impl LabCodec for SnapshotResponse<Config> {
+    type Proto = SnapshotResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::snapshot_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::snapshot_response_from_proto(proto)
+    }
+}
+
+pub struct FullSnapshot {
+    pub vote: VoteOf<Config>,
+    pub snapshot: SnapshotOf<Config, SnapshotData>,
+}
+
+impl LabCodec for FullSnapshot {
+    type Proto = FullSnapshotRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::full_snapshot_request_to_proto(
+            &self.vote,
+            &self.snapshot.meta,
+            &self.snapshot.snapshot,
+        )
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        let (vote, snapshot) = ProtoUtils::full_snapshot_request_from_proto(proto)?;
+        Ok(Self { vote, snapshot })
     }
 }

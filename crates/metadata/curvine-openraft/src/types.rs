@@ -14,12 +14,12 @@
 
 use std::fmt;
 
+use crate::LogId;
+use curvine_runtime::common::LocalTime;
 use openraft_core::type_config::alias::SnapshotMetaOf;
 use openraft_core::type_config::alias::StoredMembershipOf;
 use serde::Deserialize;
 use serde::Serialize;
-use curvine_runtime::common::LocalTime;
-use crate::LogId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabNode {
@@ -129,7 +129,7 @@ impl StoredSnapshot {
             last_membership: self.last_membership.clone(),
         }
     }
-    
+
     pub fn index(&self) -> u64 {
         self.data.apply_state.applied.map(|x| x.index).unwrap_or(0)
     }

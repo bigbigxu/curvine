@@ -17,16 +17,27 @@ use std::collections::BTreeSet;
 
 use openraft_core::entry::EntryPayload;
 use openraft_core::entry::RaftEntry;
+use openraft_core::raft::{
+    AppendEntriesRequest, SnapshotResponse, StreamAppendError, StreamAppendResult,
+    TransferLeaderError, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+};
 use openraft_core::type_config::alias::LeaderIdOf;
 use openraft_core::type_config::alias::MembershipOf;
 use openraft_core::type_config::alias::PayloadOf;
+use openraft_core::type_config::alias::SnapshotMetaOf;
+use openraft_core::type_config::alias::SnapshotOf;
 use openraft_core::type_config::alias::StoredMembershipOf;
 use openraft_core::vote::RaftLeaderId;
+use openraft_core::vote::RaftVote;
 
 use crate::codec::{
-    ApplyStateProto, EntryPayloadProto, EntryProto, LeaderIdProto, LogIdProto, MembershipConfig,
-    MembershipNode, MembershipProto, SnapshotDataProto, SnapshotFileInfoProto,
-    SnapshotFileListProto, SnapshotProto, StoredMembershipProto,
+    transfer_leader_error_proto, AppendEntriesRequestProto, AppendEntriesResponseProto,
+    AppendErrorProto, ApplyStateProto, EntryPayloadProto, EntryProto, FullSnapshotRequestProto,
+    LeaderIdProto, LogIdProto, MembershipConfig, MembershipNode, MembershipProto,
+    SnapshotDataProto, SnapshotFileInfoProto, SnapshotFileListProto, SnapshotMetaProto,
+    SnapshotProto, SnapshotResponseProto, StoredMembershipProto, TransferLeaderErrorProto,
+    TransferLeaderRequestProto, TransferLeaderResponseProto, VoteProto, VoteRequestProto,
+    VoteResponseProto,
 };
 use crate::types::ApplyState;
 use crate::types::LabCommand;
@@ -35,7 +46,7 @@ use crate::types::SnapshotData;
 use crate::types::SnapshotFileInfo;
 use crate::types::SnapshotFileList;
 use crate::types::StoredSnapshot;
-use crate::{Config, Entry, LabError, LabResult, LogId};
+use crate::{Config, Entry, LabError, LabResult, LogId, Vote};
 
 pub struct ProtoUtils;
 
@@ -277,9 +288,7 @@ impl ProtoUtils {
 
     pub fn snapshot_to_proto(snapshot: &StoredSnapshot) -> SnapshotProto {
         SnapshotProto {
-            last_membership: Some(Self::stored_membership_to_proto(
-                &snapshot.last_membership,
-            )),
+            last_membership: Some(Self::stored_membership_to_proto(&snapshot.last_membership)),
             data: Some(Self::snapshot_data_to_proto(&snapshot.data)),
         }
     }
@@ -293,7 +302,418 @@ impl ProtoUtils {
             .ok_or_else(|| LabError::invalid("snapshot has no data"))?;
         Ok(StoredSnapshot {
             last_membership: Self::stored_membership_from_proto(last_membership)?,
-            data: Self::snapshot_data_from_proto(data)?
+            data: Self::snapshot_data_from_proto(data)?,
         })
+    }
+
+    pub fn vote_to_proto(vote: &Vote) -> VoteProto {
+        VoteProto {
+            leader_id: Some(Self::leader_id_to_proto(&vote.leader_id)),
+            committed: vote.committed,
+        }
+    }
+
+    pub fn vote_from_proto(proto: VoteProto) -> LabResult<Vote> {
+        let leader_id = proto
+            .leader_id
+            .ok_or_else(|| LabError::invalid("vote has no leader id"))?;
+        Ok(<Vote as RaftVote>::from_leader_id(
+            Self::leader_id_from_proto(leader_id),
+            proto.committed,
+        ))
+    }
+
+    pub fn snapshot_meta_to_proto(meta: &SnapshotMetaOf<Config>) -> SnapshotMetaProto {
+        SnapshotMetaProto {
+            last_log_id: meta.last_log_id.as_ref().map(Self::log_id_to_proto),
+            last_membership: Some(Self::stored_membership_to_proto(&meta.last_membership)),
+        }
+    }
+
+    pub fn snapshot_meta_from_proto(proto: SnapshotMetaProto) -> LabResult<SnapshotMetaOf<Config>> {
+        let last_membership = proto
+            .last_membership
+            .ok_or_else(|| LabError::invalid("snapshot meta has no membership"))?;
+        Ok(SnapshotMetaOf::<Config> {
+            last_log_id: proto.last_log_id.map(Self::log_id_from_proto).transpose()?,
+            last_membership: Self::stored_membership_from_proto(last_membership)?,
+        })
+    }
+
+    pub fn append_entries_request_to_proto(
+        req: &AppendEntriesRequest<Config>,
+    ) -> AppendEntriesRequestProto {
+        AppendEntriesRequestProto {
+            vote: Some(Self::vote_to_proto(&req.vote)),
+            prev_log_id: req.prev_log_id.as_ref().map(Self::log_id_to_proto),
+            entries: req.entries.iter().map(Self::entry_to_proto).collect(),
+            leader_commit: req.leader_commit.as_ref().map(Self::log_id_to_proto),
+        }
+    }
+
+    pub fn append_entries_request_from_proto(
+        proto: AppendEntriesRequestProto,
+    ) -> LabResult<AppendEntriesRequest<Config>> {
+        let vote = proto
+            .vote
+            .ok_or_else(|| LabError::invalid("append entries has no vote"))?;
+        Ok(AppendEntriesRequest {
+            vote: Self::vote_from_proto(vote)?,
+            prev_log_id: proto.prev_log_id.map(Self::log_id_from_proto).transpose()?,
+            entries: proto
+                .entries
+                .into_iter()
+                .map(Self::entry_from_proto)
+                .collect::<LabResult<_>>()?,
+            leader_commit: proto
+                .leader_commit
+                .map(Self::log_id_from_proto)
+                .transpose()?,
+        })
+    }
+
+    pub fn append_entries_response_to_proto(
+        result: &StreamAppendResult<Config>,
+    ) -> AppendEntriesResponseProto {
+        match result {
+            Ok(log_id) => AppendEntriesResponseProto {
+                success: true,
+                log_id: log_id.as_ref().map(Self::log_id_to_proto),
+                error: None,
+            },
+            Err(StreamAppendError::Conflict(log_id)) => AppendEntriesResponseProto {
+                success: false,
+                log_id: None,
+                error: Some(AppendErrorProto {
+                    conflict: Some(Self::log_id_to_proto(log_id)),
+                    higher_vote: None,
+                }),
+            },
+            Err(StreamAppendError::HigherVote(vote)) => AppendEntriesResponseProto {
+                success: false,
+                log_id: None,
+                error: Some(AppendErrorProto {
+                    conflict: None,
+                    higher_vote: Some(Self::vote_to_proto(vote)),
+                }),
+            },
+        }
+    }
+
+    pub fn append_entries_response_from_proto(
+        proto: AppendEntriesResponseProto,
+    ) -> LabResult<StreamAppendResult<Config>> {
+        if proto.success {
+            return Ok(Ok(proto.log_id.map(Self::log_id_from_proto).transpose()?));
+        }
+
+        let error = proto
+            .error
+            .ok_or_else(|| LabError::invalid("append entries rejection has no error"))?;
+        if let Some(log_id) = error.conflict {
+            return Ok(Err(StreamAppendError::Conflict(Self::log_id_from_proto(
+                log_id,
+            )?)));
+        }
+        if let Some(vote) = error.higher_vote {
+            return Ok(Err(StreamAppendError::HigherVote(Self::vote_from_proto(
+                vote,
+            )?)));
+        }
+        Err(LabError::invalid("append entries rejection is empty"))
+    }
+
+    pub fn vote_request_to_proto(req: &VoteRequest<Config>) -> VoteRequestProto {
+        VoteRequestProto {
+            vote: Some(Self::vote_to_proto(&req.vote)),
+            last_log_id: req.last_log_id.as_ref().map(Self::log_id_to_proto),
+            leadership_transfer_from: req
+                .leadership_transfer_from
+                .as_ref()
+                .map(Self::vote_to_proto),
+        }
+    }
+
+    pub fn vote_request_from_proto(proto: VoteRequestProto) -> LabResult<VoteRequest<Config>> {
+        let vote = proto
+            .vote
+            .ok_or_else(|| LabError::invalid("vote request has no vote"))?;
+        Ok(VoteRequest {
+            vote: Self::vote_from_proto(vote)?,
+            last_log_id: proto.last_log_id.map(Self::log_id_from_proto).transpose()?,
+            leadership_transfer_from: proto
+                .leadership_transfer_from
+                .map(Self::vote_from_proto)
+                .transpose()?,
+        })
+    }
+
+    pub fn vote_response_to_proto(resp: &VoteResponse<Config>) -> VoteResponseProto {
+        VoteResponseProto {
+            vote: Some(Self::vote_to_proto(&resp.vote)),
+            vote_granted: resp.vote_granted,
+            last_log_id: resp.last_log_id.as_ref().map(Self::log_id_to_proto),
+        }
+    }
+
+    pub fn vote_response_from_proto(proto: VoteResponseProto) -> LabResult<VoteResponse<Config>> {
+        let vote = proto
+            .vote
+            .ok_or_else(|| LabError::invalid("vote response has no vote"))?;
+        Ok(VoteResponse {
+            vote: Self::vote_from_proto(vote)?,
+            vote_granted: proto.vote_granted,
+            last_log_id: proto.last_log_id.map(Self::log_id_from_proto).transpose()?,
+        })
+    }
+
+    pub fn transfer_leader_request_to_proto(
+        req: &TransferLeaderRequest<Config>,
+    ) -> TransferLeaderRequestProto {
+        TransferLeaderRequestProto {
+            from_leader: Some(Self::vote_to_proto(req.from_leader())),
+            to_node_id: *req.to_node_id(),
+            last_log_id: req.last_log_id().map(Self::log_id_to_proto),
+        }
+    }
+
+    pub fn transfer_leader_request_from_proto(
+        proto: TransferLeaderRequestProto,
+    ) -> LabResult<TransferLeaderRequest<Config>> {
+        let from_leader = proto
+            .from_leader
+            .ok_or_else(|| LabError::invalid("transfer leader has no sender vote"))?;
+        Ok(TransferLeaderRequest::new(
+            Self::vote_from_proto(from_leader)?,
+            proto.to_node_id,
+            proto.last_log_id.map(Self::log_id_from_proto).transpose()?,
+        ))
+    }
+
+    pub fn transfer_leader_response_to_proto(
+        result: &TransferLeaderResponse<Config>,
+    ) -> TransferLeaderResponseProto {
+        let error = match result {
+            Ok(()) => None,
+            Err(TransferLeaderError::VoteChanged { expected, actual }) => {
+                Some(TransferLeaderErrorProto {
+                    kind: transfer_leader_error_proto::Kind::VoteChanged as i32,
+                    expected_vote: Some(Self::vote_to_proto(expected)),
+                    actual_vote: Some(Self::vote_to_proto(actual)),
+                    expected_log_id: None,
+                    actual_log_id: None,
+                })
+            }
+            Err(TransferLeaderError::LogNotFlushed { expected, actual }) => {
+                Some(TransferLeaderErrorProto {
+                    kind: transfer_leader_error_proto::Kind::LogNotFlushed as i32,
+                    expected_vote: None,
+                    actual_vote: None,
+                    expected_log_id: expected.as_ref().map(Self::log_id_to_proto),
+                    actual_log_id: actual.as_ref().map(Self::log_id_to_proto),
+                })
+            }
+        };
+
+        TransferLeaderResponseProto {
+            ok: error.is_none(),
+            error,
+        }
+    }
+
+    pub fn transfer_leader_response_from_proto(
+        proto: TransferLeaderResponseProto,
+    ) -> LabResult<TransferLeaderResponse<Config>> {
+        if proto.ok {
+            return Ok(Ok(()));
+        }
+
+        let error = proto
+            .error
+            .ok_or_else(|| LabError::invalid("transfer leader rejection has no error"))?;
+        let kind = transfer_leader_error_proto::Kind::from_i32(error.kind).ok_or_else(|| {
+            LabError::invalid(format!("unknown transfer leader error: {}", error.kind))
+        })?;
+        match kind {
+            transfer_leader_error_proto::Kind::VoteChanged => {
+                let expected = error
+                    .expected_vote
+                    .ok_or_else(|| LabError::invalid("vote changed has no expected vote"))?;
+                let actual = error
+                    .actual_vote
+                    .ok_or_else(|| LabError::invalid("vote changed has no actual vote"))?;
+                Ok(Err(TransferLeaderError::VoteChanged {
+                    expected: Self::vote_from_proto(expected)?,
+                    actual: Self::vote_from_proto(actual)?,
+                }))
+            }
+            transfer_leader_error_proto::Kind::LogNotFlushed => {
+                Ok(Err(TransferLeaderError::LogNotFlushed {
+                    expected: error
+                        .expected_log_id
+                        .map(Self::log_id_from_proto)
+                        .transpose()?,
+                    actual: error
+                        .actual_log_id
+                        .map(Self::log_id_from_proto)
+                        .transpose()?,
+                }))
+            }
+            transfer_leader_error_proto::Kind::Unknown => {
+                Err(LabError::invalid("transfer leader error kind is unset"))
+            }
+        }
+    }
+
+    pub fn snapshot_response_to_proto(resp: &SnapshotResponse<Config>) -> SnapshotResponseProto {
+        SnapshotResponseProto {
+            vote: Some(Self::vote_to_proto(&resp.vote)),
+        }
+    }
+
+    pub fn snapshot_response_from_proto(
+        proto: SnapshotResponseProto,
+    ) -> LabResult<SnapshotResponse<Config>> {
+        let vote = proto
+            .vote
+            .ok_or_else(|| LabError::invalid("snapshot response has no vote"))?;
+        Ok(SnapshotResponse {
+            vote: Self::vote_from_proto(vote)?,
+        })
+    }
+
+    pub fn full_snapshot_request_to_proto(
+        vote: &Vote,
+        meta: &SnapshotMetaOf<Config>,
+        snapshot: &SnapshotData,
+    ) -> FullSnapshotRequestProto {
+        FullSnapshotRequestProto {
+            vote: Some(Self::vote_to_proto(vote)),
+            meta: Some(Self::snapshot_meta_to_proto(meta)),
+            snapshot: Some(Self::snapshot_data_to_proto(snapshot)),
+        }
+    }
+
+    pub fn full_snapshot_request_from_proto(
+        proto: FullSnapshotRequestProto,
+    ) -> LabResult<(Vote, SnapshotOf<Config, SnapshotData>)> {
+        let vote = proto
+            .vote
+            .ok_or_else(|| LabError::invalid("full snapshot has no vote"))?;
+        let meta = proto
+            .meta
+            .ok_or_else(|| LabError::invalid("full snapshot has no meta"))?;
+        let snapshot = proto
+            .snapshot
+            .ok_or_else(|| LabError::invalid("full snapshot has no data"))?;
+        Ok((
+            Self::vote_from_proto(vote)?,
+            SnapshotOf::<Config, SnapshotData> {
+                meta: Self::snapshot_meta_from_proto(meta)?,
+                snapshot: Self::snapshot_data_from_proto(snapshot)?,
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft_core::entry::EntryPayload;
+    use openraft_core::type_config::alias::LeaderIdOf;
+
+    use super::*;
+
+    fn leader_id(term: u64) -> LeaderIdOf<Config> {
+        <LeaderIdOf<Config> as RaftLeaderId>::new(term, 1)
+    }
+
+    fn vote(term: u64) -> Vote {
+        <Vote as RaftVote>::from_leader_id(leader_id(term), true)
+    }
+
+    fn log_id(term: u64, index: u64) -> LogId {
+        LogId::new(leader_id(term), index)
+    }
+
+    #[test]
+    fn append_entries_request_round_trip() {
+        let req = AppendEntriesRequest {
+            vote: vote(2),
+            prev_log_id: Some(log_id(1, 7)),
+            entries: vec![<Entry as RaftEntry>::new(log_id(2, 8), EntryPayload::Blank)],
+            leader_commit: Some(log_id(2, 8)),
+        };
+
+        let back = ProtoUtils::append_entries_request_from_proto(
+            ProtoUtils::append_entries_request_to_proto(&req),
+        )
+        .unwrap();
+
+        assert_eq!(back.vote, req.vote);
+        assert_eq!(back.prev_log_id, req.prev_log_id);
+        assert_eq!(back.entries, req.entries);
+        assert_eq!(back.leader_commit, req.leader_commit);
+    }
+
+    #[test]
+    fn append_entries_response_round_trip() {
+        let cases: Vec<StreamAppendResult<Config>> = vec![
+            Ok(None),
+            Ok(Some(log_id(3, 9))),
+            Err(StreamAppendError::Conflict(log_id(3, 4))),
+            Err(StreamAppendError::HigherVote(vote(5))),
+        ];
+
+        for case in cases {
+            let back = ProtoUtils::append_entries_response_from_proto(
+                ProtoUtils::append_entries_response_to_proto(&case),
+            )
+            .unwrap();
+            assert_eq!(back, case);
+        }
+    }
+
+    #[test]
+    fn vote_round_trip() {
+        let req = VoteRequest {
+            vote: vote(4),
+            last_log_id: Some(log_id(3, 10)),
+            leadership_transfer_from: Some(vote(3)),
+        };
+        let back =
+            ProtoUtils::vote_request_from_proto(ProtoUtils::vote_request_to_proto(&req)).unwrap();
+        assert_eq!(back, req);
+
+        let resp = VoteResponse {
+            vote: vote(4),
+            vote_granted: false,
+            last_log_id: None,
+        };
+        let back = ProtoUtils::vote_response_from_proto(ProtoUtils::vote_response_to_proto(&resp))
+            .unwrap();
+        assert_eq!(back, resp);
+    }
+
+    #[test]
+    fn transfer_leader_response_round_trip() {
+        let cases = [
+            Ok(()),
+            Err(TransferLeaderError::VoteChanged {
+                expected: vote(2),
+                actual: vote(3),
+            }),
+            Err(TransferLeaderError::LogNotFlushed {
+                expected: Some(log_id(2, 5)),
+                actual: None,
+            }),
+        ];
+
+        for case in cases {
+            let back = ProtoUtils::transfer_leader_response_from_proto(
+                ProtoUtils::transfer_leader_response_to_proto(&case),
+            )
+            .unwrap();
+            assert_eq!(back, case);
+        }
     }
 }

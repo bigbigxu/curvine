@@ -112,7 +112,7 @@ impl RocksLogStore {
         T: LabCodec,
         K: AsRef<[u8]>,
     {
-        db.put_cf(Self::META_CF, key, value.encode())?;
+        db.put_cf(Self::META_CF, key, value.encode()?)?;
         db.flush_wal(true)?;
         Ok(())
     }
@@ -127,7 +127,6 @@ impl RocksLogStore {
         key.extend_from_slice(&RocksUtils::u64_to_bytes(index));
         key
     }
-
 
     fn latest_snapshot_from(db: &DBEngine) -> LabResult<Option<StoredSnapshot>> {
         let mut last = None;
@@ -231,7 +230,7 @@ impl RocksLogStore {
             }
             first_index.get_or_insert(index);
             prev_index = Some(index);
-            batch.put_cf(Self::LOGS_CF, Self::log_key(index), entry.encode())?;
+            batch.put_cf(Self::LOGS_CF, Self::log_key(index), entry.encode()?)?;
             last_log_id = Some(entry.log_id());
         }
 
@@ -271,7 +270,7 @@ impl RocksLogStore {
             }
         }
 
-        batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, last_log_id.encode())?;
+        batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, last_log_id.encode()?)?;
         batch.commit()?;
         Ok(Some(last_log_id))
     }
@@ -319,7 +318,7 @@ impl RocksLogStore {
 
         batch.delete_range_cf(Self::LOGS_CF, start, end)?;
         match &last_log_id {
-            Some(log_id) => batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, log_id.encode())?,
+            Some(log_id) => batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, log_id.encode()?)?,
             None => batch.delete_cf(Self::META_CF, Self::LAST_LOG_KEY)?,
         }
 
@@ -383,10 +382,14 @@ impl RocksLogStore {
         };
 
         let mut batch = WriteBatch::new(db);
-        batch.put_cf(Self::META_CF, Self::LAST_PURGED_KEY, target_log_id.encode())?;
+        batch.put_cf(
+            Self::META_CF,
+            Self::LAST_PURGED_KEY,
+            target_log_id.encode()?,
+        )?;
         let moves_last = last_log.is_none_or(|last| last.index < target);
         if moves_last {
-            batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, target_log_id.encode())?;
+            batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, target_log_id.encode()?)?;
         }
 
         let start = match &last_purged {
@@ -452,7 +455,7 @@ impl RaftLogStorage<Config> for RocksLogStore {
         let vote = *vote;
 
         spawn_blocking(move || -> LabResult<()> {
-            db.put_cf(Self::META_CF, Self::VOTE_KEY, vote.encode())?;
+            db.put_cf(Self::META_CF, Self::VOTE_KEY, vote.encode()?)?;
             db.flush_wal(true)?;
             state.write().vote = Some(vote);
             Ok(())
@@ -468,7 +471,7 @@ impl RaftLogStorage<Config> for RocksLogStore {
         spawn_blocking(move || -> LabResult<()> {
             match &committed {
                 Some(committed) => {
-                    db.put_cf(Self::META_CF, Self::COMMITTED_KEY, committed.encode())?
+                    db.put_cf(Self::META_CF, Self::COMMITTED_KEY, committed.encode()?)?
                 }
                 None => db.delete_cf(Self::META_CF, Self::COMMITTED_KEY)?,
             }
@@ -589,9 +592,7 @@ impl LogStore for RocksLogStore {
             .map_err(LabError::other)?
     }
 
-    async fn wait_idle(&self) {
-       
-    }
+    async fn wait_idle(&self) {}
 }
 
 #[cfg(test)]
@@ -1244,7 +1245,7 @@ mod tests {
                 .put_cf(
                     RocksLogStore::LOGS_CF,
                     RocksLogStore::log_key(index),
-                    blank_entry(index).encode(),
+                    blank_entry(index).encode().unwrap(),
                 )
                 .unwrap();
         }

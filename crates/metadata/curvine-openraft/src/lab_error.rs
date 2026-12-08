@@ -233,6 +233,12 @@ impl From<prost::DecodeError> for LabError {
     }
 }
 
+impl From<prost::EncodeError> for LabError {
+    fn from(value: prost::EncodeError) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, value))
+    }
+}
+
 impl From<String> for LabError {
     fn from(value: String) -> Self {
         Self::Other(value)
