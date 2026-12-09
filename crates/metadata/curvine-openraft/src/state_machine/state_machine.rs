@@ -12,18 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use openraft_core::RaftSnapshotBuilder;
+use std::future::Future;
+
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::type_config::alias::SnapshotMetaOf;
-use crate::{Config, LabResult, SnapshotData, StoredSnapshot};
+use openraft_core::RaftSnapshotBuilder;
+use openraft_core::OptionalSend;
+
 use crate::log::LogStore;
+use crate::{Config, LabResult, SnapshotData, StoredSnapshot};
 
 pub trait StateMachine<T: LogStore>: RaftStateMachine<Config> + RaftSnapshotBuilder<Config> {
     fn node_id(&self) -> u64;
 
     fn log_store(&self) -> &T;
 
-    async fn create_snapshot(&mut self) -> LabResult<StoredSnapshot>;
+    fn create_snapshot(&mut self) -> impl Future<Output = LabResult<StoredSnapshot>> + OptionalSend;
 
-    async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<Config>, data: SnapshotData) -> LabResult<()>;
+    fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<Config>,
+        data: SnapshotData,
+    ) -> impl Future<Output = LabResult<()>> + OptionalSend;
 }

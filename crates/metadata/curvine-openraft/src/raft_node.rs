@@ -26,8 +26,8 @@ use openraft_core::{OptionalSend, RaftMetrics, RaftNetworkFactory};
 
 use crate::conf::JournalConfExt;
 use crate::log::LogStore;
-use crate::state_machine::{KvCommand, StateMachine};
-use crate::{Config, LabError, LabNode, LabResponse, LabResult, LabRaft};
+use crate::state_machine::StateMachine;
+use crate::{Config, LabCommand, LabError, LabNode, LabResponse, LabResult, LabRaft};
 
 /// A Raft node assembled from a log store, a state machine and a network.
 ///
@@ -101,11 +101,6 @@ where
         Ok(())
     }
 
-    /// Initialize the group when this node is the first configured peer.
-    ///
-    /// Every other member must start with empty storage and learn the
-    /// membership from the leader's log: initializing there would write a
-    /// second membership log and fork the cluster.
     pub async fn initialize(&self) -> LabResult<()> {
         let Some(first) = self.conf.journal_addrs.first() else {
             return err_ext!(LabError::invalid("journal_addrs is empty"));
@@ -148,8 +143,8 @@ where
     }
 
     /// Submit one replicated command and wait until it is applied.
-    pub async fn write(&self, command: KvCommand) -> LabResult<LabResponse> {
-        let response = self.raft.client_write(command.encode()).await?;
+    pub async fn client_write(&self, command: LabCommand) -> LabResult<LabResponse> {
+        let response = self.raft.client_write(command).await?;
         Ok(response.data)
     }
 
