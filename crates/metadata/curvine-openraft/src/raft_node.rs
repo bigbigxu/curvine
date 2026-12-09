@@ -24,7 +24,7 @@ use openraft_core::{OptionalSend, RaftMetrics, RaftNetworkFactory};
 
 use crate::conf::JournalConfExt;
 use crate::log::LogStore;
-use crate::state_machine::KvCommand;
+use crate::state_machine::{KvCommand, StateMachine};
 use crate::{Config, LabError, LabNode, LabResponse, LabResult, LabRaft};
 
 /// A Raft node assembled from a log store, a state machine and a network.
@@ -33,7 +33,8 @@ use crate::{Config, LabError, LabNode, LabResponse, LabResult, LabRaft};
 /// task; call [`Self::run`] once the rest of the server can answer RPCs.
 pub struct RaftNode<LS, SM>
 where
-    SM: RaftStateMachine<Config>,
+    LS: LogStore,
+    SM: StateMachine<LS>,
 {
     id: u64,
     raft: LabRaft<SM>,
@@ -43,7 +44,7 @@ where
 impl<LS, SM> RaftNode<LS, SM>
 where
     LS: LogStore,
-    SM: RaftStateMachine<Config>,
+    SM: StateMachine<LS>,
 {
     pub async fn build<N>(
         id: u64,
@@ -54,7 +55,7 @@ where
     ) -> LabResult<Self>
     where
         N: RaftNetworkFactory<Config>,
-        N::Network: NetSnapshot<Config, SnapshotData = SM::SnapshotData>,
+        N::Network: NetSnapshot<Config, SnapshotData = <SM as RaftStateMachine<Config>>::SnapshotData>,
     {
         let raft_conf = conf.openraft_config()?;
         let raft = LabRaft::build(id, Arc::new(raft_conf), network, log_store.clone(), sm)

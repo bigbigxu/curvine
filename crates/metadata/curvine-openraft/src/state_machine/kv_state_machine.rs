@@ -27,12 +27,12 @@ use openraft_core::type_config::alias::{SnapshotMetaOf, SnapshotOf, StoredMember
 use openraft_core::OptionalSend;
 use tokio::task::spawn_blocking;
 
-use crate::state_machine::KvCommand;
+use crate::state_machine::{KvCommand, StateMachine};
 use crate::types::{ApplyState, LabResponse, SnapshotData, SnapshotFileList, StoredSnapshot};
 use crate::log::{LogStore, RocksLogStore};
 use crate::{Config, Entry, IoResult, LabError, LabResult, LogId};
 
-pub struct RocksStateMachine {
+pub struct KVStateMachine {
     db: Arc<DBEngine>,
     log_store: RocksLogStore,
     node_id: u64,
@@ -40,7 +40,7 @@ pub struct RocksStateMachine {
     membership: StoredMembershipOf<Config>,
 }
 
-impl RocksStateMachine {
+impl KVStateMachine {
     pub const KV_CF: &str = "default";
 
     pub fn new(db: Arc<DBEngine>, log_store: RocksLogStore, node_id: u64) -> Self {
@@ -144,6 +144,17 @@ impl RocksStateMachine {
         })
     }
 
+    async fn prepare_snapshot(&self) -> LabResult<StoredSnapshot> {
+        let db = self.db.clone();
+        let node_id = self.node_id;
+        let applied = self.applied;
+        let membership = self.membership.clone();
+
+        spawn_blocking(move || Self::create_snapshot0(&db, node_id, applied, membership))
+            .await
+            .map_err(LabError::other)?
+    }
+
     async fn current_snapshot_index(&self) -> LabResult<u64> {
         let stored = self.log_store.latest_snapshot().await?;
         Ok(match stored {
@@ -210,7 +221,7 @@ impl RocksStateMachine {
     }
 }
 
-impl RaftStateMachine<Config> for RocksStateMachine {
+impl RaftStateMachine<Config> for KVStateMachine {
     type SnapshotData = SnapshotData;
     type SnapshotBuilder = RocksSnapshotBuilder;
 
@@ -261,18 +272,7 @@ impl RaftStateMachine<Config> for RocksStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> RocksSnapshotBuilder {
-        let db = self.db.clone();
-        let node_id = self.node_id;
-        let applied = self.applied;
-        let membership = self.membership.clone();
-
-        let prepared = spawn_blocking(move || {
-            Self::create_snapshot0(&db, node_id, applied, membership)
-        })
-        .await
-        .map_err(LabError::other)
-        .and_then(|prepared| prepared);
-
+        let prepared = self.prepare_snapshot().await;
         RocksSnapshotBuilder {
             log_store: self.log_store.clone(),
             prepared: Some(prepared),
@@ -319,6 +319,38 @@ impl RaftStateMachine<Config> for RocksStateMachine {
     }
 }
 
+impl StateMachine<RocksLogStore> for KVStateMachine {
+    fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    fn log_store(&self) -> &RocksLogStore {
+        &self.log_store
+    }
+
+    async fn create_snapshot(&mut self) -> LabResult<StoredSnapshot> {
+        let stored = self.prepare_snapshot().await?;
+        self.log_store.save_snapshot(&stored).await?;
+        Ok(stored)
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<Config>,
+        data: SnapshotData,
+    ) -> LabResult<()> {
+        self.install_snapshot0(meta, data).await
+    }
+}
+
+impl RaftSnapshotBuilder<Config> for KVStateMachine {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> IoResult<SnapshotOf<Config, SnapshotData>> {
+        self.get_snapshot_builder().await.build_snapshot().await
+    }
+}
+
 pub struct RocksSnapshotBuilder {
     log_store: RocksLogStore,
     prepared: Option<LabResult<StoredSnapshot>>,
@@ -359,7 +391,7 @@ mod tests {
     use super::*;
     use crate::{LabCommand, LabNode};
 
-    fn open(name: &str) -> RocksStateMachine {
+    fn open(name: &str) -> KVStateMachine {
         let (dir, log_dir) = dirs(name);
         open_at(&dir, &log_dir, true)
     }
@@ -372,10 +404,10 @@ mod tests {
         )
     }
 
-    fn open_at(dir: &str, log_dir: &str, format: bool) -> RocksStateMachine {
+    fn open_at(dir: &str, log_dir: &str, format: bool) -> KVStateMachine {
         let log_store = RocksLogStore::new(DBConf::new(log_dir), format).unwrap();
         let db = Arc::new(DBEngine::new(DBConf::new(dir), format).unwrap());
-        RocksStateMachine::new(db, log_store, 1)
+        KVStateMachine::new(db, log_store, 1)
     }
 
     fn log_id_term(index: u64, term: u64) -> LogId {
@@ -545,7 +577,7 @@ mod tests {
         assert_eq!(sm.applied_state().await.unwrap().0, None);
 
         let current = sm.get_current_snapshot().await.unwrap().unwrap();
-        sm.install_snapshot(&current.meta, current.snapshot)
+        RaftStateMachine::install_snapshot(&mut sm, &current.meta, current.snapshot)
             .await
             .unwrap();
 
@@ -591,7 +623,7 @@ mod tests {
             drop(builder);
 
             sm.apply(stream::iter(batch(vec![set(3, "k", "v2")]))).await.unwrap();
-            sm.install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
+            RaftStateMachine::install_snapshot(&mut sm, &snapshot.meta, snapshot.snapshot.clone())
                 .await
                 .unwrap();
             snapshot
@@ -600,7 +632,7 @@ mod tests {
         let mut sm = open_at(&dir, &log_dir, false);
         let current = sm.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(current.meta, snapshot.meta);
-        sm.install_snapshot(&current.meta, current.snapshot)
+        RaftStateMachine::install_snapshot(&mut sm, &current.meta, current.snapshot)
             .await
             .unwrap();
 
@@ -698,7 +730,7 @@ mod tests {
         .unwrap();
         assert_eq!(sm.get("keep").unwrap(), None);
 
-        sm.install_snapshot(&snapshot.meta, snapshot.snapshot)
+        RaftStateMachine::install_snapshot(&mut sm, &snapshot.meta, snapshot.snapshot)
             .await
             .unwrap();
 
@@ -727,7 +759,7 @@ mod tests {
             },
         );
 
-        let err = sm.install_snapshot(&meta, data).await.unwrap_err();
+        let err = RaftStateMachine::install_snapshot(&mut sm, &meta, data).await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("snapshot checkpoint is not staged locally"),
@@ -751,7 +783,7 @@ mod tests {
             },
         );
 
-        let err = sm.install_snapshot(&meta, data).await.unwrap_err();
+        let err = RaftStateMachine::install_snapshot(&mut sm, &meta, data).await.unwrap_err();
         assert!(
             err.to_string().contains("does not match its last log id"),
             "unexpected error: {err}"
@@ -789,7 +821,7 @@ mod tests {
         let mut handle = snapshot.snapshot.clone();
         handle.files_data.dir = peer_dir;
 
-        sm.install_snapshot(&snapshot.meta, handle).await.unwrap();
+        RaftStateMachine::install_snapshot(&mut sm, &snapshot.meta, handle).await.unwrap();
 
         assert_eq!(sm.get("k").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(sm.applied_state().await.unwrap().0, Some(log_id(1)));
