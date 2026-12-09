@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::{Component, Path};
-
 use curvine_core_error::{err_box, try_option_mut};
 use curvine_io::DataSlice;
 use curvine_rpc::message::{Builder, Message, RequestStatus};
@@ -21,18 +19,23 @@ use log::{debug, error};
 
 use crate::codec::{SnapshotDownloadRequestProto, SnapshotDownloadResponseProto};
 use crate::snapshot::FileReader;
-use crate::{LabError, LabResult};
+use crate::{LabResult, ProtoUtils, RaftUtils};
 
 pub struct SnapshotDownloadHandler {
     reader: Option<FileReader>,
     chunk_size: usize,
+    next_seq: i32,
 }
 
 impl SnapshotDownloadHandler {
+    /// One handler serves one connection, so it also tracks the chunk
+    /// sequence: a retried or duplicated read would desynchronize the
+    /// additive checksum silently.
     pub fn new(chunk_size: usize) -> Self {
         Self {
             reader: None,
             chunk_size,
+            next_seq: 0,
         }
     }
 
@@ -40,30 +43,26 @@ impl SnapshotDownloadHandler {
         if self.reader.is_some() {
             return err_box!("The reader has been initialized");
         }
+        Self::expect_seq(msg, 0)?;
 
         let req = msg.parse_header::<SnapshotDownloadRequestProto>()?;
-        let file = req
-            .snapshot_file
-            .as_ref()
-            .ok_or_else(|| LabError::invalid("snapshot download request has no file"))?;
-        let path = Self::snapshot_file_path(&req.dir, &file.path)?;
+        let Some(file) = req.snapshot_file.as_ref() else {
+            return err_box!("snapshot download request has no file");
+        };
+        let file = ProtoUtils::snapshot_file_info_from_proto(file.clone());
+        file.check_file(&req.dir)?;
+        let path = RaftUtils::snapshot_file_path(&req.dir, &file.path)?;
         let reader = FileReader::from_file(&path, req.offset, self.chunk_size)?;
-        if (reader.len() as u64) > file.len {
-            return err_box!(
-                "Snapshot file {} has an abnormal length, expected {}, actual {}",
-                path,
-                file.len,
-                reader.len()
-            );
-        }
 
         debug!(
-            "sender opening snapshot file for transfer: {}, len: {}",
+            "sender opening snapshot file for transfer: {}, len: {}, offset: {}",
             path,
-            reader.len()
+            reader.len(),
+            req.offset
         );
 
         self.reader = Some(reader);
+        self.next_seq = 1;
         let rep = Builder::success(msg)
             .proto_header(SnapshotDownloadResponseProto::default())
             .build();
@@ -71,6 +70,9 @@ impl SnapshotDownloadHandler {
     }
 
     pub fn read_chunk(&mut self, req: &Message) -> LabResult<Message> {
+        Self::expect_seq(req, self.next_seq)?;
+        self.next_seq += 1;
+
         let reader = try_option_mut!(self.reader);
         let builder = if !reader.has_remaining() {
             let checksum = reader.checksum();
@@ -93,18 +95,11 @@ impl SnapshotDownloadHandler {
         Ok(builder.build())
     }
 
-    pub fn complete(&mut self, msg: &Message) -> LabResult<Message> {
-        let _ = self.reader.take();
-        Ok(msg.success())
-    }
-
     pub fn handle(&mut self, msg: &Message) -> LabResult<Message> {
         let res = match msg.request_status() {
             RequestStatus::Open => self.open(msg),
 
             RequestStatus::Running => self.read_chunk(msg),
-
-            RequestStatus::Complete => self.complete(msg),
 
             _ => err_box!("Unsupported request type"),
         };
@@ -119,16 +114,14 @@ impl SnapshotDownloadHandler {
         }
     }
 
-    /// `dir` and `path` come from the peer, so a `..` component could escape
-    /// the snapshot directory being served.
-    fn snapshot_file_path(dir: &str, path: &str) -> LabResult<String> {
-        let path = Path::new(dir).join(path);
-        if path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-        {
-            return err_box!("snapshot file path escapes its directory: {}", path.display());
+    fn expect_seq(msg: &Message, expected: i32) -> LabResult<()> {
+        if msg.seq_id() != expected {
+            return err_box!(
+                "out-of-order snapshot request: seq {}, expected {}",
+                msg.seq_id(),
+                expected
+            );
         }
-        Ok(path.display().to_string())
+        Ok(())
     }
 }

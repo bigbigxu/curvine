@@ -12,23 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::future::Future;
+use crate::codec::{FullSnapshot, LabCodec};
+use crate::rpc::RaftCode;
 use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData};
+use curvine_core_error::err_box;
 use curvine_net::net::NodeAddr;
 use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
+use curvine_rpc::message::Builder;
 use curvine_runtime::runtime::Runtime;
-use std::sync::Arc;
 use futures::future::Either;
 use log::warn;
 use openraft_core::error::{RPCError, ReplicationClosed, StreamingError};
 use openraft_core::network::RPCOption;
-use openraft_core::{OptionalSend, RaftNetworkFactory, RaftNetworkV2};
-use openraft_core::raft::{AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendResult, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse};
+use openraft_core::raft::{
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendResult,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+};
 use openraft_core::type_config::alias::{SnapshotOf, VoteOf};
-use curvine_core_error::err_box;
-use curvine_rpc::message::Builder;
-use crate::codec::{FullSnapshot, LabCodec};
-use crate::rpc::RaftCode;
+use openraft_core::{OptionalSend, RaftNetworkFactory, RaftNetworkV2};
+use std::future::Future;
+use std::sync::Arc;
 
 pub struct RaftClient {
     pub connector: Arc<ClusterConnector>,
@@ -36,12 +39,7 @@ pub struct RaftClient {
 }
 
 impl RaftClient {
-    async fn call<Rq, Rep>(
-        &self,
-        code: RaftCode,
-        req: &Rq,
-        option: RPCOption,
-    ) -> LabResult<Rep>
+    async fn call<Rq, Rep>(&self, code: RaftCode, req: &Rq, option: RPCOption) -> LabResult<Rep>
     where
         Rq: LabCodec,
         Rep: LabCodec,
@@ -51,7 +49,9 @@ impl RaftClient {
 
         let ttl = option.soft_ttl();
         let result = if ttl.is_zero() {
-            self.connector.timeout_rpc::<LabError>(self.target, msg).await
+            self.connector
+                .timeout_rpc::<LabError>(self.target, msg)
+                .await
         } else {
             self.connector
                 .timeout_rpc_with_timeout::<LabError>(self.target, msg, ttl)
@@ -113,9 +113,7 @@ impl RaftNetworkV2<Config> for RaftClient {
         let cancel = std::pin::pin!(cancel);
 
         match futures::future::select(call, cancel).await {
-            Either::Left((result, _)) => {
-                result.map_err(|e| e.into_streaming_error(self.target))
-            }
+            Either::Left((result, _)) => result.map_err(|e| e.into_streaming_error(self.target)),
             Either::Right((closed, _)) => Err(StreamingError::Closed(closed)),
         }
     }
@@ -168,4 +166,3 @@ impl RaftNetworkFactory<Config> for RaftClientFactory {
         }
     }
 }
-

@@ -12,27 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use curvine_core_error::err_box;
 use curvine_io::DataSlice;
 use curvine_runtime::common::{ByteUnit, FileUtils, TimeSpent};
-use log::{debug, error, info};
+use log::{info, warn};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{spawn_blocking, JoinSet};
 
 use crate::codec::SnapshotDownloadResponseProto;
+use crate::rpc::RaftClientFactory;
 use crate::snapshot::{FileWriter, SnapshotClient};
 use crate::types::{SnapshotFileInfo, SnapshotFileList};
-use crate::{LabError, LabResult};
-use crate::rpc::RaftClientFactory;
+use crate::{LabError, LabResult, RaftUtils};
+
+struct StagingGuard {
+    dir: String,
+    keep: bool,
+}
+
+impl StagingGuard {
+    fn new(dir: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            keep: false,
+        }
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(e) = FileUtils::delete_path(&self.dir, true) {
+            warn!(
+                "failed to clean up snapshot staging directory {}: {}",
+                self.dir, e
+            );
+        }
+    }
+}
 
 /// Downloads every file of one snapshot in parallel into `snapshot_dir`.
 ///
 /// Each file is pulled over its own connection in chunks; the last chunk
 /// carries the sender's checksum, which the writer verifies against the bytes
-/// it wrote.
+/// it wrote. A failed transfer is not retried: the node restarts and downloads
+/// the snapshot again.
 pub struct DownloadJob {
     node_id: u64,
     chunk_size: usize,
@@ -63,27 +92,21 @@ impl DownloadJob {
 
     pub async fn run(&mut self) -> LabResult<String> {
         let dir = self.snapshot_dir.clone();
-        match self.run0().await {
-            Ok(_) => Ok(dir),
-
-            Err(e) => {
-                let _ = FileUtils::delete_path(dir, true);
-                Err(e)
-            }
-        }
+        let mut guard = StagingGuard::new(dir.as_str());
+        self.run0().await?;
+        guard.keep = true;
+        Ok(dir)
     }
 
     fn get_write_path(&self, file: &SnapshotFileInfo) -> LabResult<String> {
-        let mut path = PathBuf::from(&self.snapshot_dir);
-        path.push(&file.path);
-
-        if let Some(p) = path.parent() {
-            if !p.exists() {
-                FileUtils::create_dir(p, true)?;
+        let path = RaftUtils::snapshot_file_path(&self.snapshot_dir, &file.path)?;
+        if let Some(parent) = Path::new(&path).parent() {
+            if !parent.exists() {
+                FileUtils::create_dir(parent, true)?;
             }
         }
 
-        Ok(format!("{}", path.display()))
+        Ok(path)
     }
 
     fn effective_parallel(parallel: usize, total: usize) -> usize {
@@ -91,12 +114,19 @@ impl DownloadJob {
     }
 
     async fn run0(&mut self) -> LabResult<()> {
+        FileUtils::create_dir(&self.snapshot_dir, true)?;
+
         let total = self.files.files.len();
+        let total_bytes: u64 = self.files.files.iter().map(|file| file.len).sum();
         let parallel = Self::effective_parallel(self.parallel, total);
         let spend = TimeSpent::new();
         info!(
-            "Snapshot {} download start, files {}, parallel {}, owner node {}",
-            self.files.dir, total, parallel, self.node_id
+            "Snapshot {} download start, files {}, size {}, parallel {}, owner node {}",
+            self.files.dir,
+            total,
+            ByteUnit::new(total_bytes),
+            parallel,
+            self.node_id
         );
 
         let semaphore = Arc::new(Semaphore::new(parallel));
@@ -118,10 +148,7 @@ impl DownloadJob {
                     .map_err(|e| LabError::other(format!("Snapshot download cancelled: {}", e)))?;
 
                 let writer = FileWriter::from_file(&path, chunk_size)?;
-                let client = factory.create_client(node_id).await?;
-                let client = SnapshotClient::new(dir, file, client);
-
-                Self::download_file(client, 0, writer).await
+                Self::download_file(&factory, node_id, &dir, file, writer).await
             });
         }
 
@@ -143,9 +170,10 @@ impl DownloadJob {
             Some(e) => Err(e),
             None => {
                 info!(
-                    "Snapshot {} download complete, files {}, cost {} ms",
+                    "Snapshot {} download complete, files {}, size {}, cost {} ms",
                     self.files.dir,
                     total,
+                    ByteUnit::new(total_bytes),
                     spend.used_ms()
                 );
                 Ok(())
@@ -153,100 +181,89 @@ impl DownloadJob {
         }
     }
 
-    pub async fn download_file(
-        client: SnapshotClient,
-        offset: u64,
-        mut writer: FileWriter,
+    async fn download_file(
+        factory: &RaftClientFactory,
+        node_id: u64,
+        dir: &str,
+        file: SnapshotFileInfo,
+        writer: FileWriter,
     ) -> LabResult<()> {
-        let mut seq_id = 0;
+        let client = factory.create_client(node_id).await?;
+        let mtime = file.mtime;
+        let client = SnapshotClient::new(dir.to_string(), file, client);
+        let writer = Arc::new(Mutex::new(writer));
         let spend = TimeSpent::new();
+        let mut seq_id = 0;
 
-        let _ = client.open_file(seq_id, offset).await?;
+        let _ = client.open_file(seq_id, 0).await?;
         seq_id += 1;
         loop {
-            if writer.write_len() > client.file_len() {
-                return err_box!(
-                    "Snapshot file {} abnormal read length, expected {}, actual {}",
-                    client.file_path(),
-                    client.file_len(),
-                    writer.write_len()
-                );
-            }
-
             let msg = client.read_data(seq_id).await?;
             seq_id += 1;
 
             // Check whether the read is finished.
             if msg.header_len() > 0 {
                 let header: SnapshotDownloadResponseProto = msg.parse_header()?;
-                if header.is_last {
-                    let receiver_checksum = writer.checksum();
-                    let sender_checksum = header.checksum;
-                    if writer.write_len() != client.file_len() {
-                        error!(
-                            "receiver snapshot file {} length mismatch! \
-                            written_len: {}, expected_len: {}, \
-                            receiver_checksum: {}, sender_checksum: {}",
-                            client.file_path(),
-                            writer.write_len(),
-                            client.file_len(),
-                            receiver_checksum,
-                            sender_checksum
-                        );
-                        return err_box!(
-                            "Snapshot file {}, length verification failed, \
-                            written_len: {}, expected_len: {}",
-                            client.file_path(),
-                            writer.write_len(),
-                            client.file_len()
-                        );
-                    }
-                    if sender_checksum != receiver_checksum {
-                        error!(
-                            "receiver snapshot file {} checksum mismatch! \
-                            receiver_checksum: {}, sender_checksum: {}, \
-                            written_len: {}, expected_len: {}",
-                            client.file_path(),
-                            receiver_checksum,
-                            sender_checksum,
-                            writer.write_len(),
-                            client.file_len()
-                        );
-                        return err_box!(
-                            "Snapshot file {}, checksum verification failed, \
-                            receiver_checksum: {}, sender_checksum: {}",
-                            client.file_path(),
-                            receiver_checksum,
-                            sender_checksum
-                        );
-                    }
-                    debug!(
-                        "receiver snapshot file {} checksum verified, checksum: {}",
-                        client.file_path(),
-                        receiver_checksum
+                if !header.is_last {
+                    return err_box!(
+                        "snapshot file {} ended without the last chunk",
+                        client.file_path()
                     );
-                    break;
-                } else {
-                    return err_box!("Status Error");
                 }
+
+                let (written_len, receiver_checksum) = {
+                    let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    (writer.write_len(), writer.checksum())
+                };
+                let sender_checksum = header.checksum;
+                if written_len != client.file_len() || sender_checksum != receiver_checksum {
+                    return err_box!(
+                        "Snapshot file {} verification failed, \
+                        written_len: {}, expected_len: {}, \
+                        receiver_checksum: {}, sender_checksum: {}",
+                        client.file_path(),
+                        written_len,
+                        client.file_len(),
+                        receiver_checksum,
+                        sender_checksum
+                    );
+                }
+
+                let completed = writer.clone();
+                spawn_blocking(move || {
+                    completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .complete(mtime)
+                })
+                .await
+                .map_err(LabError::other)??;
+
+                info!(
+                    "Snapshot file {} from {} download complete, len {}, cost {} ms",
+                    client.file_path(),
+                    client.remote_addr(),
+                    ByteUnit::new(client.file_len()),
+                    spend.used_ms()
+                );
+                return Ok(());
             }
 
-            // Data is written to the file.
             match msg.data {
-                DataSlice::Buffer(buf) => writer.write_chunk(&buf[..])?,
+                DataSlice::Buffer(buf) => {
+                    let writer = writer.clone();
+                    spawn_blocking(move || {
+                        writer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_chunk(&buf[..])
+                    })
+                    .await
+                    .map_err(LabError::other)??;
+                }
                 _ => return err_box!("Unsupported data transfer method"),
             }
         }
-
-        info!(
-            "Snapshot file {} from {} download complete, len {}, cost {} ms",
-            client.file_path(),
-            client.remote_addr(),
-            ByteUnit::new(client.file_len()),
-            spend.used_ms()
-        );
-
-        Ok(())
     }
 }
 

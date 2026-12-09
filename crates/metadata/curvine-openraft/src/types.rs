@@ -15,7 +15,8 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::{LabResult, LogId};
+use crate::{LabError, LabResult, LogId};
+use curvine_core_error::err_ext;
 use curvine_runtime::common::{FileUtils, LocalTime};
 use openraft_core::type_config::alias::SnapshotMetaOf;
 use openraft_core::type_config::alias::StoredMembershipOf;
@@ -77,6 +78,21 @@ pub enum LabResponse {
     Rejected(String),
 }
 
+/// One linearizable read authorized by a leader, shaped to travel to a
+/// follower through an application RPC.
+///
+/// A follower rebuilds an openraft `Linearizer` from these fields and waits
+/// until its own state machine applies `max(noop_log_id, committed)`.
+/// `applied` belongs to `node_id`; a follower does not reuse it as its own
+/// progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadAuthorization {
+    pub node_id: u64,
+    pub noop_log_id: LogId,
+    pub committed: Option<LogId>,
+    pub applied: Option<LogId>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApplyState {
     pub applied: Option<LogId>,
@@ -87,9 +103,51 @@ pub struct ApplyState {
 pub struct SnapshotFileInfo {
     pub path: String,
     pub mtime: u64,
-    pub ctime: u64,
     pub len: u64,
-    pub checksum: u64,
+}
+
+impl SnapshotFileInfo {
+    /// Verifies `dir/path` still has the recorded length and mtime; the error
+    /// names the file and the attribute that changed.
+    pub fn check_file(&self, dir: &str) -> LabResult<()> {
+        if self.path.is_empty() {
+            return err_ext!(LabError::invalid(
+                "snapshot manifest contains an empty file path"
+            ));
+        }
+        let path = Path::new(dir).join(&self.path);
+        let meta = FileUtils::metadata(&path).map_err(|e| {
+            LabError::other(format!(
+                "snapshot file {} is not readable: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        if meta.len() != self.len {
+            return err_ext!(LabError::invalid(format!(
+                "snapshot file {} length changed: recorded {}, actual {}",
+                path.display(),
+                self.len,
+                meta.len()
+            )));
+        }
+        let mtime = FileUtils::mtime(&meta).map_err(|e| {
+            LabError::other(format!(
+                "snapshot file {} mtime is not readable: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        if mtime != self.mtime {
+            return err_ext!(LabError::invalid(format!(
+                "snapshot file {} mtime changed: recorded {}, actual {}",
+                path.display(),
+                self.mtime,
+                mtime
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -101,8 +159,9 @@ pub struct SnapshotFileList {
 impl SnapshotFileList {
     /// Enumerates a checkpoint directory.
     ///
-    /// The recorded length is what a remote member verifies each downloaded
-    /// file against; `checksum` is produced by the transfer itself, not here.
+    /// The recorded length and mtime are what `check_ready` verifies: a file
+    /// whose mtime no longer matches was rewritten after the manifest was taken
+    /// and does not belong to this generation.
     pub fn scan(dir: impl AsRef<str>) -> LabResult<Self> {
         let dir = dir.as_ref();
         let mut files = Vec::new();
@@ -110,10 +169,8 @@ impl SnapshotFileList {
             let meta = FileUtils::metadata(Path::new(dir).join(&path))?;
             files.push(SnapshotFileInfo {
                 path,
-                mtime: FileUtils::mtime(&meta).unwrap_or(0),
-                ctime: FileUtils::ctime(&meta).unwrap_or(0),
+                mtime: FileUtils::mtime(&meta)?,
                 len: meta.len(),
-                checksum: 0,
             });
         }
 
@@ -121,6 +178,35 @@ impl SnapshotFileList {
             dir: dir.to_string(),
             files,
         })
+    }
+
+    /// Verifies the directory exists and every recorded file still matches its
+    /// length and mtime.
+    pub fn check_ready(&self) -> LabResult<()> {
+        if self.dir.is_empty() {
+            return err_ext!(LabError::invalid(
+                "snapshot checkpoint directory is not recorded"
+            ));
+        }
+        if !FileUtils::exists(&self.dir) {
+            return err_ext!(LabError::invalid(format!(
+                "snapshot checkpoint directory {} does not exist",
+                self.dir
+            )));
+        }
+
+        for file in &self.files {
+            file.check_file(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.len).sum()
     }
 }
 
@@ -141,6 +227,10 @@ impl SnapshotData {
             apply_state,
         }
     }
+
+    pub fn check_ready(&self) -> LabResult<()> {
+        self.files_data.check_ready()
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -159,6 +249,22 @@ impl StoredSnapshot {
 
     pub fn index(&self) -> u64 {
         self.data.apply_state.applied.map(|x| x.index).unwrap_or(0)
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.data.node_id
+    }
+
+    pub fn data_dir(&self) -> &str {
+        &self.data.files_data.dir
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.data.files_data.file_count()
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.data.files_data.file_bytes()
     }
 }
 
@@ -237,5 +343,57 @@ mod tests {
         assert_eq!(files[0].len, 3);
         assert_eq!(files[1].path, "CURRENT");
         assert_eq!(files[1].len, 16);
+
+        let meta = FileUtils::metadata(Path::new(&dir).join("000005.sst")).unwrap();
+        assert_eq!(files[0].mtime, FileUtils::mtime(&meta).unwrap());
+    }
+
+    #[test]
+    fn check_ready_verifies_the_directory_and_every_file() {
+        let dir = curvine_runtime::common::Utils::test_sub_dir(format!(
+            "openraft-ready-{}",
+            curvine_runtime::common::Utils::rand_id()
+        ));
+        std::fs::write(Path::new(&dir).join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+
+        let list = SnapshotFileList::scan(&dir).unwrap();
+        list.check_ready().unwrap();
+
+        let mut rewritten = list.clone();
+        rewritten.files[0].mtime += 1;
+        let err = rewritten.check_ready().unwrap_err().to_string();
+        assert!(
+            err.contains("CURRENT"),
+            "the error must name the file: {err}"
+        );
+        assert!(
+            err.contains("mtime"),
+            "the error must name the attribute: {err}"
+        );
+
+        let mut truncated = list.clone();
+        truncated.files[0].len += 1;
+        let err = truncated.check_ready().unwrap_err().to_string();
+        assert!(
+            err.contains("length"),
+            "the error must name the attribute: {err}"
+        );
+
+        std::fs::remove_file(Path::new(&dir).join("CURRENT")).unwrap();
+        let err = list.check_ready().unwrap_err().to_string();
+        assert!(
+            err.contains("not readable"),
+            "the error must name the file: {err}"
+        );
+
+        let missing = SnapshotFileList {
+            dir: format!("{dir}-missing"),
+            files: vec![],
+        };
+        let err = missing.check_ready().unwrap_err().to_string();
+        assert!(
+            err.contains("does not exist"),
+            "the error must name the cause: {err}"
+        );
     }
 }

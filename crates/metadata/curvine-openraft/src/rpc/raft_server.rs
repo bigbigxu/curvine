@@ -119,7 +119,7 @@ impl<SM: RaftStateMachine<Config, SnapshotData = SnapshotData>> MessageHandler f
         let raft = &self.raft;
 
         let Some(header) = &msg.header else {
-            return err_box!("missing message header")
+            return err_box!("missing message header");
         };
 
         let payload = match code {
@@ -146,7 +146,7 @@ impl<SM: RaftStateMachine<Config, SnapshotData = SnapshotData>> MessageHandler f
                     self.node_id,
                     &self.conf,
                     self.factory.clone(),
-                    req.snapshot.snapshot
+                    req.snapshot.snapshot,
                 )?
                 .fetch()
                 .await?;

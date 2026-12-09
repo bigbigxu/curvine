@@ -16,18 +16,21 @@ use std::future::Future;
 
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::type_config::alias::SnapshotMetaOf;
-use openraft_core::RaftSnapshotBuilder;
 use openraft_core::OptionalSend;
+use openraft_core::RaftSnapshotBuilder;
 
 use crate::log::LogStore;
 use crate::{Config, LabResult, SnapshotData, StoredSnapshot};
 
-pub trait StateMachine<T: LogStore>: RaftStateMachine<Config> + RaftSnapshotBuilder<Config> {
+pub trait StateMachine<T: LogStore>:
+    RaftStateMachine<Config> + RaftSnapshotBuilder<Config>
+{
     fn node_id(&self) -> u64;
 
     fn log_store(&self) -> &T;
 
-    fn create_snapshot(&mut self) -> impl Future<Output = LabResult<StoredSnapshot>> + OptionalSend;
+    fn create_snapshot(&mut self)
+        -> impl Future<Output = LabResult<StoredSnapshot>> + OptionalSend;
 
     fn install_snapshot(
         &mut self,
