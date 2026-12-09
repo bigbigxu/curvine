@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use bytes::{BufMut, BytesMut};
+use openraft_core::error::{RPCError, StreamingError, Unreachable};
 use curvine_core_error::{CommonError, ErrorExt};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
@@ -27,7 +28,7 @@ use openraft_core::errors::LinearizableReadError;
 use openraft_core::errors::RaftError;
 use openraft_core::type_config::alias::NodeIdOf;
 use openraft_core::StorageError;
-
+use curvine_io::IOError;
 use crate::types::LabNode;
 use crate::types::LabTypeConfig;
 
@@ -68,6 +69,9 @@ pub enum LabError {
 
     #[error("{0}")]
     Other(String),
+
+    #[error(transparent)]
+    RPC(#[from] RPCError<Config>),
 }
 
 impl LabError {
@@ -81,6 +85,19 @@ impl LabError {
 
     pub fn other(error: impl ToString) -> Self {
         Self::Other(error.to_string())
+    }
+
+    pub fn into_rpc_error(self, target: u64) -> RPCError<Config> {
+        match self {
+            Self::RPC(error) => error,
+            other => RPCError::Unreachable(Unreachable::from_string(format!(
+                "raft node {target}: {other}"
+            ))),
+        }
+    }
+
+    pub fn into_streaming_error(self, target: u64) -> StreamingError<Config> {
+        self.into_rpc_error(target).into()
     }
 
     pub fn forward_reason(&self) -> Option<ForwardReason> {
@@ -147,6 +164,12 @@ impl From<ForwardToLeader<Config>> for LabError {
         } else {
             Self::LeaderNotReady
         }
+    }
+}
+
+impl From<IOError> for LabError {
+    fn from(value: IOError) -> Self {
+        Self::IO(value.into_raw())
     }
 }
 

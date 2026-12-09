@@ -21,7 +21,9 @@ use openraft_core::network::NetSnapshot;
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::{Config as RaftConfig, OptionalSend, RaftMetrics, RaftNetworkFactory};
 
-use crate::{Config, KvCommand, LabNode, LabResponse, LabResult, LabRaft, LogStore};
+use crate::log::LogStore;
+use crate::state_machine::KvCommand;
+use crate::{Config, LabNode, LabResponse, LabResult, LabRaft};
 
 /// A Raft node assembled from a log store, a state machine and a network.
 ///

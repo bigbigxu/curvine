@@ -29,7 +29,8 @@ use tokio::task::spawn_blocking;
 
 use crate::state_machine::KvCommand;
 use crate::types::{ApplyState, LabResponse, SnapshotData, StoredSnapshot};
-use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, LogStore, RocksLogStore};
+use crate::log::{LogStore, RocksLogStore};
+use crate::{Config, Entry, IoResult, LabError, LabResult, LogId};
 
 pub struct RocksStateMachine {
     db: Arc<DBEngine>,

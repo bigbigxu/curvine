@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod client;
-pub use client::{RpcNetwork, RpcNetworkClient};
+mod raft_client;
+pub use self::raft_client::*;
 
 mod raft_code;
 pub use raft_code::RaftCode;

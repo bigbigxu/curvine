@@ -14,32 +14,25 @@
 
 use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
-mod lab_error;
-pub use lab_error::LabError;
-
-mod log;
-pub use log::{LogStore, RocksLogStore};
-
-mod state_machine;
-pub use state_machine::{KvCommand, RocksSnapshotBuilder, RocksStateMachine};
-
-mod network;
-pub use network::{LabNetwork, LabNetworkClient};
-
-mod rpc;
-pub use rpc::{RaftServer, RpcNetwork, RpcNetworkClient};
+pub mod log;
+pub mod state_machine;
+pub mod rpc;
+pub mod codec;
 
 mod raft_node;
 pub use raft_node::RaftNode;
 
-mod codec;
+mod lab_error;
+pub use lab_error::LabError;
 
 mod types;
 pub use types::*;
 
 mod proto_utils;
+pub use self::proto_utils::ProtoUtils;
 
-pub use proto_utils::ProtoUtils;
+mod lab_group;
+pub use lab_group::LabGroup;
 
 pub type LabResult<T> = Result<T, LabError>;
 pub type IoResult<T> = Result<T, std::io::Error>;

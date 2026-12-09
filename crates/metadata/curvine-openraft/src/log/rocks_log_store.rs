@@ -19,7 +19,8 @@ use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use crate::codec::LabCodec;
-use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, LogStore, StoredSnapshot, Vote};
+use crate::log::LogStore;
+use crate::{Config, Entry, IoResult, LabError, LabResult, LogId, StoredSnapshot, Vote};
 use curvine_core_error::{err_ext, CommonResult};
 use curvine_rocksdb::DBConf;
 use curvine_rocksdb::DBEngine;
@@ -605,7 +606,7 @@ mod tests {
     use crate::types::LabNode;
     use crate::types::SnapshotData;
     use crate::types::SnapshotFileList;
-    use crate::LogStore;
+    use crate::log::LogStore;
     use curvine_runtime::common::Utils;
     use openraft_core::entry::EntryPayload;
     use openraft_core::type_config::alias::LeaderIdOf;
