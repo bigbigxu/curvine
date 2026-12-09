@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use curvine_config::JournalConf;
+use curvine_core_error::err_ext;
 use openraft_core::async_runtime::WatchReceiver;
 use openraft_core::base::BoxFuture;
+use openraft_core::errors::{InitializeError, RaftError};
 use openraft_core::network::NetSnapshot;
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::{OptionalSend, RaftMetrics, RaftNetworkFactory};
@@ -37,6 +39,7 @@ where
     SM: StateMachine<LS>,
 {
     id: u64,
+    conf: Arc<JournalConf>,
     raft: LabRaft<SM>,
     log_store: LS,
 }
@@ -47,8 +50,7 @@ where
     SM: StateMachine<LS>,
 {
     pub async fn build<N>(
-        id: u64,
-        conf: &JournalConf,
+        conf: Arc<JournalConf>,
         log_store: LS,
         sm: SM,
         network: N,
@@ -57,11 +59,13 @@ where
         N: RaftNetworkFactory<Config>,
         N::Network: NetSnapshot<Config, SnapshotData = <SM as RaftStateMachine<Config>>::SnapshotData>,
     {
+        let id = conf.node_id()?;
         let raft_conf = conf.openraft_config()?;
         let raft = LabRaft::build(id, Arc::new(raft_conf), network, log_store.clone(), sm)
             .await?;
         Ok(Self {
             id,
+            conf,
             raft,
             log_store,
         })
@@ -97,9 +101,39 @@ where
         Ok(())
     }
 
-    pub async fn initialize(&self, members: BTreeMap<u64, LabNode>) -> LabResult<()> {
-        self.raft.initialize(members).await?;
-        Ok(())
+    /// Initialize the group when this node is the first configured peer.
+    ///
+    /// Every other member must start with empty storage and learn the
+    /// membership from the leader's log: initializing there would write a
+    /// second membership log and fork the cluster.
+    pub async fn initialize(&self) -> LabResult<()> {
+        let Some(first) = self.conf.journal_addrs.first() else {
+            return err_ext!(LabError::invalid("journal_addrs is empty"));
+        };
+        if first.id != self.id {
+            return Ok(());
+        }
+        if self.raft.is_initialized().await? {
+            return Ok(());
+        }
+
+        let members: BTreeMap<u64, LabNode> = self
+            .conf
+            .journal_addrs
+            .iter()
+            .map(|peer| {
+                (
+                    peer.id,
+                    LabNode::new(peer.hostname.clone(), peer.port as u32),
+                )
+            })
+            .collect();
+
+        match self.raft.initialize(members).await {
+            Ok(()) => Ok(()),
+            Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
     
     pub async fn trigger_snapshot(&self) -> LabResult<()> {

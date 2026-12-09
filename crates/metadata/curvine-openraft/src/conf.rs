@@ -13,20 +13,33 @@
 // limitations under the License.
 
 use curvine_config::JournalConf;
+use curvine_core_error::err_ext;
 use openraft_core::{Config as RaftConfig, SnapshotPolicy};
 
-use crate::LabResult;
+use crate::{LabError, LabResult};
 
 pub trait JournalConfExt {
-    /// Builds the openraft runtime config from the `openraft_*` settings and
-    /// validates it.
     fn openraft_config(&self) -> LabResult<RaftConfig>;
+
+    fn node_id(&self) -> LabResult<u64>;
 }
 
 impl JournalConfExt for JournalConf {
+    fn node_id(&self) -> LabResult<u64> {
+        let addr = self.local_addr();
+        let Some(peer) = self
+            .journal_addrs
+            .iter()
+            .find(|peer| peer.hostname == addr.hostname && peer.port == addr.port)
+        else {
+            return err_ext!(LabError::invalid(format!(
+                "not a journal peer, address {addr}"
+            )));
+        };
+        Ok(peer.id)
+    }
+
     fn openraft_config(&self) -> LabResult<RaftConfig> {
-        // openraft rejects `LogsSinceLast(0)`, so a zero entry trigger maps to
-        // the explicit "never" policy.
         fn snapshot_policy(entries: u64) -> SnapshotPolicy {
             match entries {
                 0 => SnapshotPolicy::Never,
