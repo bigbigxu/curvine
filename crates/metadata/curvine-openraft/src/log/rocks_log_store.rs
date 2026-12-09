@@ -53,8 +53,6 @@ struct State {
 #[derive(Clone)]
 pub struct RocksLogStore {
     db: Arc<DBEngine>,
-    /// Purge retention window; fixed at construction.
-    retain: u64,
     state: ArcRwLock<State>,
 }
 
@@ -68,7 +66,7 @@ impl RocksLogStore {
     const LAST_LOG_KEY: &str = "last_log";
     const SNAPSHOT_PREFIX: &str = "snapshot/";
 
-    pub fn new(conf: DBConf, compact_retain_entries: u64, format: bool) -> LabResult<Self> {
+    pub fn new(conf: DBConf, format: bool) -> LabResult<Self> {
         let conf = conf
             .add_cf(Self::META_CF)
             .add_cf(Self::LOGS_CF)
@@ -88,7 +86,6 @@ impl RocksLogStore {
         };
         Ok(Self {
             db,
-            retain: compact_retain_entries,
             state: ArcRwLock::new(state),
         })
     }
@@ -198,14 +195,6 @@ impl RocksLogStore {
             res.push(entry);
         }
         Ok(res)
-    }
-
-    fn read_entry(db: &DBEngine, index: u64) -> LabResult<Option<Entry>> {
-        let bytes = db.get_cf(Self::LOGS_CF, Self::log_key(index))?;
-        match bytes {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(Entry::decode(&bytes)?)),
-        }
     }
 
     /// Persist in one batch (memtable only, no fsync); the caller's WAL flush
@@ -332,7 +321,6 @@ impl RocksLogStore {
     fn save_purge(
         db: &DBEngine,
         log_id: LogId,
-        retain: u64,
         last_purged: Option<LogId>,
         last_log: Option<LogId>,
     ) -> LabResult<Option<(LogId, Option<LogId>)>> {
@@ -347,9 +335,7 @@ impl RocksLogStore {
             }
         }
 
-        // Keep `retain` entries below the requested purge point for UFS replay,
-        // mirroring the journal compaction window in curvine-raft.
-        let target = log_id.index.saturating_sub(retain);
+        let target = log_id.index;
 
         if let Some(purged) = &last_purged {
             if target <= purged.index {
@@ -371,26 +357,15 @@ impl RocksLogStore {
             }
         }
 
-        // The recorded floor must carry the real log id at `target`, not a
-        // fabricated leader id.
-        let target_log_id = if target == log_id.index {
-            log_id
-        } else {
-            match Self::read_entry(db, target)? {
-                Some(entry) => entry.log_id(),
-                None => return Ok(None),
-            }
-        };
-
         let mut batch = WriteBatch::new(db);
         batch.put_cf(
             Self::META_CF,
             Self::LAST_PURGED_KEY,
-            target_log_id.encode()?,
+            log_id.encode()?,
         )?;
         let moves_last = last_log.is_none_or(|last| last.index < target);
         if moves_last {
-            batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, target_log_id.encode()?)?;
+            batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, log_id.encode()?)?;
         }
 
         let start = match &last_purged {
@@ -404,12 +379,8 @@ impl RocksLogStore {
         )?;
 
         batch.commit_and_flush_wal(true)?;
-        let new_last = if moves_last {
-            Some(target_log_id)
-        } else {
-            None
-        };
-        Ok(Some((target_log_id, new_last)))
+        let new_last = if moves_last { Some(log_id) } else { None };
+        Ok(Some((log_id, new_last)))
     }
 }
 
@@ -552,7 +523,6 @@ impl RaftLogStorage<Config> for RocksLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId) -> IoResult<()> {
-        let retain = self.retain;
         let (last_purged, last_log) = {
             let state = self.state.read();
             (state.last_purged, state.last_log)
@@ -561,7 +531,7 @@ impl RaftLogStorage<Config> for RocksLogStore {
         let state = self.state.clone();
         spawn_blocking(move || -> LabResult<()> {
             if let Some((new_purged, new_last)) =
-                Self::save_purge(&db, log_id, retain, last_purged, last_log)?
+                Self::save_purge(&db, log_id, last_purged, last_log)?
             {
                 let mut state = state.write();
                 state.last_purged = Some(new_purged);
@@ -615,9 +585,9 @@ mod tests {
     use openraft_core::type_config::TypeConfigExt;
     use openraft_core::vote::RaftLeaderId;
 
-    fn open(name: &str, retain: u64, format: bool) -> RocksLogStore {
+    fn open(name: &str, format: bool) -> RocksLogStore {
         let dir = Utils::test_sub_dir(format!("openraft-log-{}-{}", name, Utils::rand_id()));
-        RocksLogStore::new(DBConf::new(dir.as_str()), retain, format).unwrap()
+        RocksLogStore::new(DBConf::new(dir.as_str()), format).unwrap()
     }
 
     fn log_id(index: u64) -> LogId {
@@ -676,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn append_then_read_round_trip() {
-        let mut store = open("round-trip", 0, true);
+        let mut store = open("round-trip", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -692,7 +662,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncate_keeps_the_boundary_entry() {
-        let mut store = open("truncate", 0, true);
+        let mut store = open("truncate", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -707,8 +677,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn purge_keeps_only_the_retention_window() {
-        let mut store = open("purge", 3, true);
+    async fn purge_removes_entries_up_to_the_boundary() {
+        let mut store = open("purge", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -717,11 +687,10 @@ mod tests {
         store.purge(log_id(10)).await.unwrap();
 
         let state = store.get_log_state().await.unwrap();
-        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(7));
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
         assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
 
-        let entries = store.try_get_log_entries(1..=10).await.unwrap();
-        assert_eq!(indices(&entries), vec![8, 9, 10]);
+        assert!(store.try_get_log_entries(1..=10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -729,7 +698,7 @@ mod tests {
         let dir = Utils::test_sub_dir(format!("openraft-log-restart-{}", Utils::rand_id()));
 
         {
-            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, true).unwrap();
+            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), true).unwrap();
             // Await the append's background flush (the signal fires once the WAL
             // is fsynced) so the entries and the DB handle settle before the drop.
             let (tx, rx) = Config::oneshot::<Result<(), io::Error>>();
@@ -742,7 +711,7 @@ mod tests {
             store.save_vote(&Vote::new(1, 1)).await.unwrap();
         }
 
-        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, false).unwrap();
+        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), false).unwrap();
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_log_id.map(|l| l.index), Some(5));
         assert_eq!(state.last_purged_log_id, None);
@@ -758,7 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn append_overwrites_the_suffix() {
-        let mut store = open("overwrite", 0, true);
+        let mut store = open("overwrite", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -784,7 +753,7 @@ mod tests {
 
     #[tokio::test]
     async fn append_above_purge_marker_succeeds() {
-        let mut store = open("append-after-purge", 3, true);
+        let mut store = open("append-after-purge", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -797,12 +766,12 @@ mod tests {
             .unwrap();
 
         let entries = store.try_get_log_entries(8..=12).await.unwrap();
-        assert_eq!(indices(&entries), vec![8, 9, 10, 11, 12]);
+        assert_eq!(indices(&entries), vec![11, 12]);
     }
 
     #[tokio::test]
     async fn append_below_purge_marker_errors() {
-        let mut store = open("append-below-purge", 3, true);
+        let mut store = open("append-below-purge", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -815,12 +784,12 @@ mod tests {
             .is_err());
 
         let entries = store.try_get_log_entries(8..=10).await.unwrap();
-        assert_eq!(indices(&entries), vec![8, 9, 10]);
+        assert!(entries.is_empty());
     }
 
     #[tokio::test]
     async fn empty_append_completes_callback_without_writing() {
-        let mut store = open("empty-append", 0, true);
+        let mut store = open("empty-append", true);
         let (tx, rx) = Config::oneshot::<Result<(), io::Error>>();
         store
             .append(Vec::<Entry>::new(), IOFlushed::signal(tx))
@@ -838,11 +807,11 @@ mod tests {
         let dir = Utils::test_sub_dir(format!("openraft-log-commit-none-{}", Utils::rand_id()));
 
         {
-            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, true).unwrap();
+            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), true).unwrap();
             store.save_committed(Some(log_id(3))).await.unwrap();
         }
         {
-            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, false).unwrap();
+            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), false).unwrap();
             assert_eq!(
                 store.read_committed().await.unwrap().map(|l| l.index),
                 Some(3)
@@ -851,13 +820,13 @@ mod tests {
             assert_eq!(store.read_committed().await.unwrap(), None);
         }
 
-        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, false).unwrap();
+        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), false).unwrap();
         assert_eq!(store.read_committed().await.unwrap(), None);
     }
 
     #[tokio::test]
     async fn snapshot_round_trip() {
-        let store = open("snapshot-round-trip", 0, true);
+        let store = open("snapshot-round-trip", true);
         assert!(store.latest_snapshot().await.unwrap().is_none());
 
         let snapshot = stored_snapshot(5);
@@ -868,7 +837,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshots_accumulate_by_log_id() {
-        let store = open("snapshot-accumulate", 0, true);
+        let store = open("snapshot-accumulate", true);
         store.save_snapshot(&stored_snapshot(3)).await.unwrap();
         store.save_snapshot(&stored_snapshot(5)).await.unwrap();
 
@@ -884,7 +853,7 @@ mod tests {
 
     #[tokio::test]
     async fn all_snapshots_are_listed_in_index_order() {
-        let store = open("snapshot-list", 0, true);
+        let store = open("snapshot-list", true);
         assert!(store.read_snapshots().await.unwrap().is_empty());
 
         store
@@ -901,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_newest_snapshot_is_the_largest_index() {
-        let store = open("snapshot-index-order", 0, true);
+        let store = open("snapshot-index-order", true);
         store
             .save_snapshot(&stored_snapshot_term(9, 1))
             .await
@@ -936,18 +905,18 @@ mod tests {
     async fn snapshot_survives_reopen() {
         let dir = Utils::test_sub_dir(format!("openraft-log-snapshot-{}", Utils::rand_id()));
         {
-            let store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, true).unwrap();
+            let store = RocksLogStore::new(DBConf::new(dir.as_str()), true).unwrap();
             store.save_snapshot(&stored_snapshot(7)).await.unwrap();
         }
 
-        let store = RocksLogStore::new(DBConf::new(dir.as_str()), 0, false).unwrap();
+        let store = RocksLogStore::new(DBConf::new(dir.as_str()), false).unwrap();
         let loaded = store.latest_snapshot().await.unwrap().unwrap();
         assert_eq!(loaded.meta().last_log_id.map(|l| l.index), Some(7));
     }
 
     #[tokio::test]
     async fn empty_snapshot_round_trips() {
-        let store = open("snapshot-empty", 0, true);
+        let store = open("snapshot-empty", true);
         let snapshot = StoredSnapshot::default();
 
         store.save_snapshot(&snapshot).await.unwrap();
@@ -959,7 +928,7 @@ mod tests {
     async fn snapshot_without_membership_is_rejected() {
         use prost::Message;
 
-        let store = open("snapshot-invalid", 0, true);
+        let store = open("snapshot-invalid", true);
         let proto = SnapshotProto {
             last_membership: None,
             data: None,
@@ -982,7 +951,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrupt_snapshot_bytes_are_rejected() {
-        let store = open("snapshot-corrupt", 0, true);
+        let store = open("snapshot-corrupt", true);
         store
             .db
             .put_cf(
@@ -997,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_snapshot_accepts_the_same_snapshot_again() {
-        let store = open("snapshot-save-idempotent", 0, true);
+        let store = open("snapshot-save-idempotent", true);
         let snapshot = stored_snapshot(5);
         store.save_snapshot(&snapshot).await.unwrap();
         store.save_snapshot(&snapshot).await.unwrap();
@@ -1007,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_beyond_the_durable_snapshot_errors() {
-        let mut store = open("purge-beyond-snapshot", 0, true);
+        let mut store = open("purge-beyond-snapshot", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -1043,7 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_contiguous_append_errors() {
-        let mut store = open("non-contiguous", 0, true);
+        let mut store = open("non-contiguous", true);
         let entries = vec![blank_entry(1), blank_entry(3)];
 
         assert!(store.append(entries, IOFlushed::noop()).await.is_err());
@@ -1052,7 +1021,7 @@ mod tests {
 
     #[tokio::test]
     async fn append_leaving_a_hole_errors() {
-        let mut store = open("hole", 0, true);
+        let mut store = open("hole", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -1075,7 +1044,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncate_none_clears_everything() {
-        let mut store = open("truncate-all", 0, true);
+        let mut store = open("truncate-all", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -1091,7 +1060,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncate_beyond_tail_errors() {
-        let mut store = open("truncate-beyond", 0, true);
+        let mut store = open("truncate-beyond", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -1102,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_is_idempotent_and_tracks_its_floor() {
-        let mut store = open("purge-twice", 2, true);
+        let mut store = open("purge-twice", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -1116,7 +1085,7 @@ mod tests {
                 .unwrap()
                 .last_purged_log_id
                 .map(|l| l.index),
-            Some(8)
+            Some(10)
         );
 
         store.purge(log_id(10)).await.unwrap();
@@ -1127,7 +1096,7 @@ mod tests {
                 .unwrap()
                 .last_purged_log_id
                 .map(|l| l.index),
-            Some(8)
+            Some(10)
         );
 
         store
@@ -1143,15 +1112,14 @@ mod tests {
                 .unwrap()
                 .last_purged_log_id
                 .map(|l| l.index),
-            Some(10)
+            Some(12)
         );
-        let entries = store.try_get_log_entries(..).await.unwrap();
-        assert_eq!(indices(&entries), vec![11, 12]);
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn purge_beyond_tail_errors() {
-        let mut store = open("purge-beyond", 0, true);
+        let mut store = open("purge-beyond", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await
@@ -1169,7 +1137,7 @@ mod tests {
         let dir = Utils::test_sub_dir(format!("openraft-log-purge-restart-{}", Utils::rand_id()));
 
         {
-            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 3, true).unwrap();
+            let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), true).unwrap();
             let (tx, rx) = Config::oneshot::<Result<(), io::Error>>();
             store
                 .append(blank_entries(1..=10), IOFlushed::signal(tx))
@@ -1179,18 +1147,17 @@ mod tests {
             store.purge(log_id(10)).await.unwrap();
         }
 
-        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), 3, false).unwrap();
+        let mut store = RocksLogStore::new(DBConf::new(dir.as_str()), false).unwrap();
         let state = store.get_log_state().await.unwrap();
-        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(7));
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
         assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
 
-        let entries = store.try_get_log_entries(..).await.unwrap();
-        assert_eq!(indices(&entries), vec![8, 9, 10]);
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn truncate_none_keeps_the_purge_floor() {
-        let mut store = open("truncate-none-after-purge", 3, true);
+        let mut store = open("truncate-none-after-purge", true);
         store
             .append(blank_entries(1..=10), IOFlushed::noop())
             .await
@@ -1200,15 +1167,15 @@ mod tests {
         store.truncate_after(None).await.unwrap();
 
         let state = store.get_log_state().await.unwrap();
-        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(7));
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
         // openraft convention: an empty log reports the floor as its tail.
-        assert_eq!(state.last_log_id.map(|l| l.index), Some(7));
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
         assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn open_ended_reads() {
-        let mut store = open("open-ended", 0, true);
+        let mut store = open("open-ended", true);
         store
             .append(blank_entries(1..=6), IOFlushed::noop())
             .await
@@ -1239,7 +1206,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_reports_a_physical_gap() {
-        let mut store = open("physical-gap", 0, true);
+        let mut store = open("physical-gap", true);
         for index in [2, 4] {
             store
                 .db
@@ -1260,7 +1227,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_reads_see_growing_prefixes() {
-        let mut store = open("concurrent-append", 0, true);
+        let mut store = open("concurrent-append", true);
         let mut reader = store.clone();
 
         let scan = tokio::spawn(async move {
@@ -1289,7 +1256,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_reads_survive_purge_and_truncate() {
-        let mut store = open("concurrent-churn", 2, true);
+        let mut store = open("concurrent-churn", true);
         store
             .append(blank_entries(1..=20), IOFlushed::noop())
             .await
@@ -1323,7 +1290,7 @@ mod tests {
 
     #[tokio::test]
     async fn validation_error_carries_its_location() {
-        let mut store = open("err-ctx", 0, true);
+        let mut store = open("err-ctx", true);
         store
             .append(blank_entries(1..=5), IOFlushed::noop())
             .await

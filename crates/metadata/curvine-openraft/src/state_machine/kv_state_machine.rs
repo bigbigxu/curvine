@@ -373,7 +373,7 @@ mod tests {
     }
 
     fn open_at(dir: &str, log_dir: &str, format: bool) -> RocksStateMachine {
-        let log_store = RocksLogStore::new(DBConf::new(log_dir), 0, format).unwrap();
+        let log_store = RocksLogStore::new(DBConf::new(log_dir), format).unwrap();
         let db = Arc::new(DBEngine::new(DBConf::new(dir), format).unwrap());
         RocksStateMachine::new(db, log_store, 1)
     }

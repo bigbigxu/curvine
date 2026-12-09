@@ -38,6 +38,9 @@ pub use raft_utils::RaftUtils;
 mod lab_group;
 pub use lab_group::LabGroup;
 
+mod conf;
+pub use conf::JournalConfExt;
+
 pub type LabResult<T> = Result<T, LabError>;
 pub type IoResult<T> = Result<T, std::io::Error>;
 

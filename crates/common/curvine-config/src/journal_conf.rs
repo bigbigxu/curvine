@@ -62,10 +62,12 @@ pub struct JournalConf {
     // it off for A/B comparison or rollback without a rebuild.
     pub coalesce_add_block: bool,
 
-    // Follower time trigger for creating a snapshot. Entry count can also
-    // request one, but `snapshot_min_interval` still allows only one snapshot
-    // inside that window. The follower timer never fires while
-    // `snapshot_entries` is zero, since that value disables follower snapshots.
+    // Time trigger for creating a snapshot. On both stacks the timer is driven
+    // by the application; on openraft it calls `RaftNode::trigger_snapshot`
+    // (openraft's own count trigger already covers every node, so there is no
+    // follower/leader split). Entry count can also request one, but
+    // `snapshot_min_interval` still allows only one snapshot inside that
+    // window. The timer never fires while `snapshot_entries` is zero.
     pub snapshot_interval: String,
 
     // Minimum gap between snapshots on the leader and on followers.
@@ -92,9 +94,14 @@ pub struct JournalConf {
     /// path pays it on every call.
     pub leader_create_snapshot: Option<bool>,
 
-    // How many entries are created after creating snapshots.
-    // Zero disables snapshot creation: the leader stops counting entries and a
-    // follower skips both this trigger and the `snapshot_interval` timer.
+    // How many entries are created after creating snapshots. openraft maps it
+    // to its snapshot policy: a snapshot is built once the committed log has
+    // grown this many entries since the last snapshot or attempt. That count
+    // trigger fires on every node there, the leader included, so it pays the
+    // checkpoint copy's metadata write stall without the raft-rs
+    // `leader_create_snapshot` role gate. Zero disables snapshot creation: no
+    // entry counting, no automatic snapshots on either stack, and the
+    // `snapshot_interval` timer stays idle.
     pub snapshot_entries: u64,
 
     pub snapshot_read_chunk_size: usize,
@@ -150,6 +157,110 @@ pub struct JournalConf {
     // Raft requests to retry the cache configuration to prevent duplicate requests.
     pub raft_retry_cache_size: u64,
     pub raft_retry_cache_ttl: String,
+
+    // openraft (curvine-openraft) configuration. The openraft stack reads
+    // these `openraft_*` fields plus the shared storage and snapshot settings
+    // (`journal_dir`, `rocksdb`, `snapshot_read_chunk_size`,
+    // `snapshot_download_parallel`, `snapshot_entries`, `snapshot_interval`,
+    // `snapshot_min_interval`, `retain_checkpoint_num`); the raft-rs stack
+    // never reads the `openraft_*` fields, so each deployment tunes one stack
+    // only.
+    //
+    // Timing defaults are the raft-rs values converted to milliseconds
+    // (10/30 election ticks and 3 heartbeat ticks at a 1s tick); the remaining
+    // defaults follow openraft's guidance where raft-rs has no counterpart.
+    // openraft's `snapshot_max_chunk_size` is not exposed: transfers use
+    // `full_snapshot` and chunking is driven by `snapshot_read_chunk_size`.
+
+    // Randomized election timeout range. The minimum must stay strictly above
+    // the heartbeat interval.
+    //
+    // The maximum is also the leader lease: a leader serves linearizable reads
+    // while a quorum is within this window, and a local follower lease read
+    // would be up to the same window stale. Follower reads must therefore go
+    // through ReadIndex instead of trusting the lease.
+    pub openraft_election_timeout_min_ms: u64,
+    pub openraft_election_timeout_max_ms: u64,
+
+    // Leader heartbeat interval, about one third of the minimum election
+    // timeout. It is also the hard deadline of one replication RPC (openraft
+    // enforces 3/4 of it), so one append payload must transfer and fsync well
+    // within 3/4 of this interval.
+    pub openraft_heartbeat_interval_ms: u64,
+
+    // Run a Pre-Vote round before a real election. Matches the raft-rs
+    // `pre_vote = true`.
+    pub openraft_enable_pre_vote: bool,
+
+    // Whether a restarted former leader campaigns immediately in a higher term.
+    // That campaign ignores `enable_elect`, so this must stay false while
+    // `recover_from_peers` quarantine is holding the member back.
+    pub openraft_enable_leader_restore: bool,
+
+    // Maximum log entries per replication payload. openraft has no byte cap on
+    // an append, so the payload is this count times the entry size; the
+    // application must keep one journal record small (the sender-side
+    // `writer_flush_batch_bytes` flush) for 8 records to stay near the 64 MiB
+    // RPC frame and inside the replication RPC deadline.
+    pub openraft_max_payload_entries: u64,
+
+    // Maximum log entries that merging may put into one storage write. It is
+    // counted in entries, not bytes: one large record makes the merged write
+    // large, so this stays below openraft's default instead of copying it.
+    pub openraft_max_append_entries: u64,
+
+    // Minimal number of applied logs to purge in one batch.
+    pub openraft_purge_batch_size: u64,
+
+    // Timeout for sending and installing one full snapshot, end to end.
+    // openraft's 200ms default covers a lab, not a metadata checkpoint copy.
+    pub openraft_install_snapshot_timeout_ms: u64,
+
+    // Replication retry backoff policy, in openraft's backoff syntax. It only
+    // governs replication restarts; RPC client retries stay on `rpc_retry_*`.
+    pub openraft_backoff: String,
+
+    // Suppress a leader's periodic heartbeat to a follower that already
+    // acknowledged replication within this interval. 0 disables suppression.
+    // When non-zero,
+    // `openraft_heartbeat_interval_ms + openraft_heartbeat_min_interval_ms`
+    // must stay strictly below `openraft_election_timeout_min_ms`, or
+    // suppression could delay a heartbeat past the follower's election
+    // deadline.
+    pub openraft_heartbeat_min_interval_ms: u64,
+
+    // Quorum-loss quiet period, alternating with an equal send phase. While
+    // quiet the leader holds back heartbeats, log replication and snapshots,
+    // so a partitioned leader stops retrying to an unreachable minority. 0
+    // disables it. When non-zero it must be at least
+    // `2 * openraft_election_timeout_max_ms`: the leader lease plus one more
+    // maximum election timeout.
+    pub openraft_quorum_loss_probe_interval_ms: u64,
+
+    // Capacity of the API channel that client writes, votes and trigger
+    // requests enter. A full channel blocks submitters instead of growing
+    // memory.
+    pub openraft_api_channel_size: u64,
+
+    // Capacity of the channel that publishes metrics and state changes to
+    // watchers.
+    pub openraft_notification_channel_size: u64,
+
+    // Capacity of the channel that hands apply batches to the state machine
+    // worker. A full channel backpressures RaftCore instead of growing memory.
+    pub openraft_state_machine_channel_size: u64,
+
+    // Let the state machine worker buffer without bound when it falls behind.
+    // Off keeps metadata memory bounded by
+    // `openraft_state_machine_channel_size` batches (the raft-rs stack sized
+    // this with `writer_channel_size`, where 0 meant unbounded).
+    pub openraft_enable_unbounded_state_machine_buffer: bool,
+
+    // Allow the leader to reset replication progress when a follower's log is
+    // found reverted. Off in production: the reset adds no quorum-safety
+    // check. A single planned restore grants the one-shot permission with
+    // `RaftNode::allow_next_revert` instead of enabling this globally.
+    pub openraft_allow_log_reversion: bool,
 
     // The number of checkpoints saved. It also sets the raft log retention
     // window applied when compacting: the window keeps
@@ -344,6 +455,17 @@ impl JournalConf {
             .unwrap_or(self.journal_addrs.len() == 1)
     }
 
+    /// Raft log retention window shared by both stacks: the product of
+    /// `retain_checkpoint_num` and `snapshot_entries`, so every saved
+    /// checkpoint stays replayable from the retained log. The openraft stack
+    /// uses it as `max_in_snapshot_log_to_keep`, which also keeps those
+    /// entries sendable to a lagging follower instead of forcing a full
+    /// snapshot transfer; the raft-rs stack uses it as its compaction window
+    /// below the purge point.
+    pub fn compact_retain_entries(&self) -> u64 {
+        (self.retain_checkpoint_num as u64).saturating_mul(self.snapshot_entries)
+    }
+
     pub fn get_checkpoint_path(&self, id: u64) -> String {
         format!("{}/ck-{}", self.db_conf().checkpoint_dir, id)
     }
@@ -437,6 +559,24 @@ impl Default for JournalConf {
             raft_retry_cache_size: 100_000,
             raft_retry_cache_ttl: "10m".to_string(),
 
+            openraft_election_timeout_min_ms: 10_000,
+            openraft_election_timeout_max_ms: 30_000,
+            openraft_heartbeat_interval_ms: 3_000,
+            openraft_enable_pre_vote: true,
+            openraft_enable_leader_restore: false,
+            openraft_max_payload_entries: 8,
+            openraft_max_append_entries: 1024,
+            openraft_purge_batch_size: 1,
+            openraft_install_snapshot_timeout_ms: 600_000,
+            openraft_backoff: "200ms".to_string(),
+            openraft_heartbeat_min_interval_ms: 3_000,
+            openraft_quorum_loss_probe_interval_ms: 0,
+            openraft_api_channel_size: 65_536,
+            openraft_notification_channel_size: 65_536,
+            openraft_state_machine_channel_size: 1024,
+            openraft_enable_unbounded_state_machine_buffer: false,
+            openraft_allow_log_reversion: false,
+
             retain_checkpoint_num: 3,
 
             ignore_reply_error: false,
@@ -472,5 +612,39 @@ mod tests {
         assert!(conf.rocksdb.use_bloom_filter);
         assert!(!conf.rocksdb.disable_wal);
         assert_eq!(conf.scan_batch_size, 500);
+    }
+
+    #[test]
+    fn partial_openraft_table_keeps_the_other_defaults() {
+        let raw = r#"
+            openraft_election_timeout_min_ms = 5000
+            snapshot_entries = 0
+        "#;
+        let conf: JournalConf = toml::from_str(raw).unwrap();
+
+        assert_eq!(conf.openraft_election_timeout_min_ms, 5_000);
+        assert_eq!(conf.snapshot_entries, 0);
+        assert_eq!(conf.openraft_election_timeout_max_ms, 30_000);
+        assert_eq!(conf.openraft_max_payload_entries, 8);
+        assert_eq!(conf.openraft_heartbeat_min_interval_ms, 3_000);
+        assert_eq!(conf.openraft_quorum_loss_probe_interval_ms, 0);
+        assert_eq!(conf.openraft_state_machine_channel_size, 1024);
+        assert!(!conf.openraft_enable_unbounded_state_machine_buffer);
+        assert!(!conf.openraft_allow_log_reversion);
+        assert_eq!(conf.compact_retain_entries(), 0);
+    }
+
+    #[test]
+    fn retention_window_follows_the_snapshot_period() {
+        let conf = JournalConf::default();
+
+        assert_eq!(conf.compact_retain_entries(), 3_000_000);
+
+        let conf = JournalConf {
+            snapshot_entries: 100,
+            retain_checkpoint_num: 2,
+            ..Default::default()
+        };
+        assert_eq!(conf.compact_retain_entries(), 200);
     }
 }
