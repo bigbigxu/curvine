@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::fmt;
+use std::path::Path;
 
-use crate::LogId;
-use curvine_runtime::common::LocalTime;
+use crate::{LabResult, LogId};
+use curvine_runtime::common::{FileUtils, LocalTime};
 use openraft_core::type_config::alias::SnapshotMetaOf;
 use openraft_core::type_config::alias::StoredMembershipOf;
 use serde::Deserialize;
@@ -95,6 +96,32 @@ pub struct SnapshotFileInfo {
 pub struct SnapshotFileList {
     pub dir: String,
     pub files: Vec<SnapshotFileInfo>,
+}
+
+impl SnapshotFileList {
+    /// Enumerates a checkpoint directory.
+    ///
+    /// The recorded length is what a remote member verifies each downloaded
+    /// file against; `checksum` is produced by the transfer itself, not here.
+    pub fn scan(dir: impl AsRef<str>) -> LabResult<Self> {
+        let dir = dir.as_ref();
+        let mut files = Vec::new();
+        for path in FileUtils::list_files(dir, false)? {
+            let meta = FileUtils::metadata(Path::new(dir).join(&path))?;
+            files.push(SnapshotFileInfo {
+                path,
+                mtime: FileUtils::mtime(&meta).unwrap_or(0),
+                ctime: FileUtils::ctime(&meta).unwrap_or(0),
+                len: meta.len(),
+                checksum: 0,
+            });
+        }
+
+        Ok(Self {
+            dir: dir.to_string(),
+            files,
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -189,5 +216,26 @@ mod tests {
         let node = LabNode::new("127.0.0.1", 9000);
 
         assert_eq!(node.to_string(), "127.0.0.1:9000");
+    }
+
+    #[test]
+    fn scan_records_every_checkpoint_file() {
+        let dir = curvine_runtime::common::Utils::test_sub_dir(format!(
+            "openraft-scan-{}",
+            curvine_runtime::common::Utils::rand_id()
+        ));
+        std::fs::write(Path::new(&dir).join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        std::fs::write(Path::new(&dir).join("000005.sst"), b"sst").unwrap();
+
+        let list = SnapshotFileList::scan(&dir).unwrap();
+
+        assert_eq!(list.dir, dir);
+        let mut files = list.files;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "000005.sst");
+        assert_eq!(files[0].len, 3);
+        assert_eq!(files[1].path, "CURRENT");
+        assert_eq!(files[1].len, 16);
     }
 }

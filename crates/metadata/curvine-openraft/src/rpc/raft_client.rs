@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::future::Future;
+use crate::snapshot::SnapshotClientFactory;
 use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData};
 use curvine_net::net::NodeAddr;
 use curvine_rpc::client::{ClientConf, ClusterConnector};
@@ -62,7 +63,7 @@ impl RaftClient {
         let Some(header) = response.header else {
             return err_box!("raft rpc response header is missing");
         };
-        Ok(Rep::decode(&header)?)
+        Rep::decode(&header)
     }
 }
 
@@ -145,6 +146,11 @@ impl RaftClientFactory {
         }
 
         Ok(RaftClientFactory { connector })
+    }
+
+    /// Connections used by the receiving side to pull snapshot files.
+    pub fn snapshot_client_factory(&self) -> SnapshotClientFactory {
+        SnapshotClientFactory::new(self.connector.clone())
     }
 }
 

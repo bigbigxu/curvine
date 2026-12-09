@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use bytes::{BufMut, BytesMut};
-use openraft_core::error::{RPCError, StreamingError, Unreachable};
+use openraft_core::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use curvine_core_error::{CommonError, ErrorExt};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
@@ -90,6 +90,9 @@ impl LabError {
     pub fn into_rpc_error(self, target: u64) -> RPCError<Config> {
         match self {
             Self::RPC(error) => error,
+            Self::IO(error) => RPCError::Network(NetworkError::from_string(format!(
+                "raft node {target}: {error}"
+            ))),
             other => RPCError::Unreachable(Unreachable::from_string(format!(
                 "raft node {target}: {other}"
             ))),
@@ -437,5 +440,44 @@ mod tests {
 
         assert!(matches!(&error, LabError::IO(_)));
         assert!(!error.retry_leader());
+    }
+
+    #[test]
+    fn io_error_retries_at_once() {
+        let error = LabError::from(io::Error::other("connection reset"));
+        assert!(matches!(error.into_rpc_error(2), RPCError::Network(_)));
+
+        let error = LabError::invalid("malformed header");
+        assert!(matches!(error.into_rpc_error(2), RPCError::Network(_)));
+    }
+
+    #[test]
+    fn remote_error_backs_off() {
+        let error = LabError::other("raft stopped");
+        assert!(matches!(
+            error.into_rpc_error(2),
+            RPCError::Unreachable(_)
+        ));
+    }
+
+    #[test]
+    fn rpc_error_passes_through() {
+        let error =
+            LabError::RPC(RPCError::Unreachable(Unreachable::from_string("stopped")));
+        let rpc = error.into_rpc_error(2);
+
+        assert!(matches!(rpc, RPCError::Unreachable(e) if e.to_string().contains("stopped")));
+    }
+
+    #[test]
+    fn streaming_error_keeps_the_classification() {
+        assert!(matches!(
+            LabError::from(io::Error::other("connection reset")).into_streaming_error(2),
+            StreamingError::Network(_)
+        ));
+        assert!(matches!(
+            LabError::other("raft stopped").into_streaming_error(2),
+            StreamingError::Unreachable(_)
+        ));
     }
 }

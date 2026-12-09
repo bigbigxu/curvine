@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use curvine_core_error::err_ext;
 use curvine_rocksdb::{DBEngine, WriteBatch};
-use curvine_runtime::common::FileUtils;
+use curvine_runtime::common::{FileUtils, LocalTime};
 use futures::StreamExt;
 use openraft_core::entry::{EntryPayload, RaftEntry};
 use openraft_core::storage::{
@@ -28,7 +28,7 @@ use openraft_core::OptionalSend;
 use tokio::task::spawn_blocking;
 
 use crate::state_machine::KvCommand;
-use crate::types::{ApplyState, LabResponse, SnapshotData, StoredSnapshot};
+use crate::types::{ApplyState, LabResponse, SnapshotData, SnapshotFileList, StoredSnapshot};
 use crate::log::{LogStore, RocksLogStore};
 use crate::{Config, Entry, IoResult, LabError, LabResult, LogId};
 
@@ -126,14 +126,21 @@ impl RocksStateMachine {
     ) -> LabResult<StoredSnapshot> {
         let snapshot_id = applied.as_ref().map(|log_id| log_id.index).unwrap_or(0);
         let dir = db.create_checkpoint(snapshot_id)?;
+        // A remote member has no other way to learn what to fetch: the file
+        // list recorded here is the download manifest and its length checks.
+        let files_data = SnapshotFileList::scan(&dir)?;
 
-        let state = ApplyState {
-            applied,
-            ufs_applied: applied,
-        };
         Ok(StoredSnapshot {
             last_membership: membership,
-            data: SnapshotData::with_dir(node_id, dir, state),
+            data: SnapshotData {
+                node_id,
+                create_time: LocalTime::mills(),
+                files_data,
+                apply_state: ApplyState {
+                    applied,
+                    ufs_applied: applied,
+                },
+            },
         })
     }
 
@@ -625,6 +632,16 @@ mod tests {
         assert_eq!(snapshot.snapshot.apply_state.applied, Some(log_id(2)));
         assert!(snapshot.snapshot.files_data.dir.ends_with("ck-2"));
         assert!(FileUtils::exists(&snapshot.snapshot.files_data.dir));
+        assert!(snapshot
+            .snapshot
+            .files_data
+            .files
+            .iter()
+            .any(|file| file.path == "CURRENT"));
+        for file in &snapshot.snapshot.files_data.files {
+            let path = std::path::Path::new(&snapshot.snapshot.files_data.dir).join(&file.path);
+            assert_eq!(FileUtils::metadata(&path).unwrap().len(), file.len);
+        }
 
         let current = sm.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(current.meta, snapshot.meta);

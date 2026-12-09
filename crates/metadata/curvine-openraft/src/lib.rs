@@ -17,6 +17,7 @@ use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 pub mod log;
 pub mod state_machine;
 pub mod rpc;
+pub mod snapshot;
 pub mod codec;
 
 mod raft_node;

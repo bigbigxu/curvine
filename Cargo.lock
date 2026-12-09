@@ -2643,6 +2643,7 @@ dependencies = [
  "curvine-rocksdb",
  "curvine-rpc",
  "curvine-runtime",
+ "flate2",
  "futures",
  "log",
  "openraft",

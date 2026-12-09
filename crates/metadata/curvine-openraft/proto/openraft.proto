@@ -161,3 +161,14 @@ message FullSnapshotRequestProto {
     SnapshotMetaProto meta = 2;
     SnapshotDataProto snapshot = 3;
 }
+
+message SnapshotDownloadRequestProto {
+    string dir = 1;
+    SnapshotFileInfoProto snapshot_file = 2;
+    uint64 offset = 3;
+}
+
+message SnapshotDownloadResponseProto {
+    bool is_last = 1;
+    uint64 checksum = 2;
+}
