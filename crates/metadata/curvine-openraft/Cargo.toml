@@ -16,6 +16,7 @@ curvine-net = { workspace = true }
 curvine-rpc = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-rocksdb = { workspace = true }
+curvine-config = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }

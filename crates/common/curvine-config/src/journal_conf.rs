@@ -344,6 +344,10 @@ impl JournalConf {
             .unwrap_or(self.journal_addrs.len() == 1)
     }
 
+    pub fn get_checkpoint_path(&self, id: u64) -> String {
+        format!("{}/ck-{}", self.db_conf().checkpoint_dir, id)
+    }
+
     pub fn new_client_conf(&self) -> ClientConf {
         ClientConf {
             io_threads: self.io_threads,

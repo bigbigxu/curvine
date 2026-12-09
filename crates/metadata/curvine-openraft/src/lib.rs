@@ -32,6 +32,9 @@ pub use types::*;
 mod proto_utils;
 pub use self::proto_utils::ProtoUtils;
 
+mod raft_utils;
+pub use raft_utils::RaftUtils;
+
 mod lab_group;
 pub use lab_group::LabGroup;
 

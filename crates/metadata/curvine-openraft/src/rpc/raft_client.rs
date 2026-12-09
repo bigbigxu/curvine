@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use std::future::Future;
-use crate::snapshot::SnapshotClientFactory;
 use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData};
 use curvine_net::net::NodeAddr;
-use curvine_rpc::client::{ClientConf, ClusterConnector};
+use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
 use curvine_runtime::runtime::Runtime;
 use std::sync::Arc;
 use futures::future::Either;
@@ -148,9 +147,9 @@ impl RaftClientFactory {
         Ok(RaftClientFactory { connector })
     }
 
-    /// Connections used by the receiving side to pull snapshot files.
-    pub fn snapshot_client_factory(&self) -> SnapshotClientFactory {
-        SnapshotClientFactory::new(self.connector.clone())
+    pub async fn create_client(&self, node_id: u64) -> LabResult<RpcClient> {
+        let client = self.connector.create_client_with_id(node_id, false).await?;
+        Ok(client)
     }
 }
 
