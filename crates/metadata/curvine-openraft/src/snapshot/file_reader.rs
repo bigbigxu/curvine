@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use bytes::BytesMut;
-use curvine_core_error::CommonResult;
+use curvine_core_error::{err_box, CommonResult};
 use curvine_io::LocalFile;
 use curvine_runtime::common::Utils;
 use flate2::read::ZlibEncoder;
@@ -30,6 +30,13 @@ pub struct FileReader {
 impl FileReader {
     pub fn from_file<T: AsRef<str>>(file: T, offset: u64, chunk_size: usize) -> LabResult<Self> {
         let inner = LocalFile::with_read(file, offset)?;
+        if offset > inner.len() as u64 {
+            return err_box!(
+                "snapshot read offset {} exceeds file length {}",
+                offset,
+                inner.len()
+            );
+        }
 
         Ok(Self {
             inner,

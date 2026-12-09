@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
-
-use curvine_core_error::err_box;
-use curvine_runtime::common::{FileUtils, Utils};
-use log::info;
 use curvine_config::JournalConf;
+use curvine_runtime::common::Utils;
+use log::info;
+
 use crate::rpc::RaftClientFactory;
 use crate::snapshot::DownloadJob;
-use crate::types::{SnapshotData, SnapshotFileInfo};
+use crate::types::SnapshotData;
 use crate::LabResult;
 
 pub enum SnapshotFetcher {
@@ -40,12 +38,7 @@ impl SnapshotFetcher {
         let parallel = conf.snapshot_download_parallel;
 
         if data.node_id == node_id {
-            if !Self::local_snapshot_ready(&data.files_data.dir, &data.files_data.files) {
-                return err_box!(
-                    "local snapshot under {} is incomplete, it cannot be reused",
-                    data.files_data.dir
-                );
-            }
+            data.files_data.check_ready()?;
             info!(
                 "snapshot from node {} is readable at {}, using it in place",
                 data.node_id, data.files_data.dir
@@ -58,21 +51,6 @@ impl SnapshotFetcher {
         Ok(Self::Remote(data, job))
     }
 
-    fn staging_dir(root: &str) -> String {
-        let dir = Path::new(root).join(format!("ck-{}", Utils::rand_id()));
-        format!("{}", dir.display())
-    }
-
-    /// The local copy is reusable only when every manifest file exists with the
-    /// expected length; mtime/ctime are not compared because copying the
-    /// directory legitimately changes them.
-    fn local_snapshot_ready(dir: &str, files: &[SnapshotFileInfo]) -> bool {
-        files.iter().all(|file| {
-            let path = Path::new(dir).join(&file.path);
-            matches!(FileUtils::metadata(&path), Ok(meta) if meta.len() == file.len)
-        })
-    }
-
     pub async fn fetch(self) -> LabResult<SnapshotData> {
         match self {
             Self::Local(snapshot) => Ok(snapshot),
@@ -82,44 +60,5 @@ impl SnapshotFetcher {
                 Ok(data)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::SnapshotFetcher;
-    use crate::types::SnapshotFileInfo;
-    use curvine_runtime::common::Utils;
-
-    fn file(name: &str, len: u64) -> SnapshotFileInfo {
-        SnapshotFileInfo {
-            path: name.to_string(),
-            mtime: 0,
-            ctime: 0,
-            len,
-            checksum: 0,
-        }
-    }
-
-    #[test]
-    fn local_copy_needs_every_file_at_the_manifest_length() {
-        let dir = Utils::test_file();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(format!("{dir}/CURRENT"), b"abc").unwrap();
-
-        assert!(SnapshotFetcher::local_snapshot_ready(
-            &dir,
-            &[file("CURRENT", 3)]
-        ));
-        assert!(!SnapshotFetcher::local_snapshot_ready(
-            &dir,
-            &[file("CURRENT", 4)]
-        ));
-        assert!(!SnapshotFetcher::local_snapshot_ready(
-            &dir,
-            &[file("MISSING", 3)]
-        ));
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

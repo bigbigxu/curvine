@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::{Component, Path};
+
 use bytes::BytesMut;
 use curvine_core_error::err_box;
 
@@ -21,6 +23,19 @@ use crate::LabResult;
 pub struct RaftUtils;
 
 impl RaftUtils {
+    pub(crate) fn snapshot_file_path(dir: &str, path: &str) -> LabResult<String> {
+        let relative = Path::new(path);
+        if relative.as_os_str().is_empty()
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return err_box!("snapshot file path must be relative: {path}");
+        }
+        Ok(Path::new(dir).join(relative).display().to_string())
+    }
+
     /// Upper bound on zlib output for `len` bytes of input (`compressBound`).
     pub(crate) fn compress_bound(len: usize) -> usize {
         len.saturating_add(len >> 12)
@@ -59,5 +74,21 @@ impl RaftUtils {
             out.extend_from_slice(&tmp[..n]);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RaftUtils;
+    use std::path::Path;
+
+    #[test]
+    fn snapshot_file_paths_stay_under_the_directory() {
+        let path = RaftUtils::snapshot_file_path("/ck-1", "sub/000005.sst").unwrap();
+        assert_eq!(Path::new(&path), Path::new("/ck-1").join("sub/000005.sst"));
+
+        assert!(RaftUtils::snapshot_file_path("/ck-1", "").is_err());
+        assert!(RaftUtils::snapshot_file_path("/ck-1", "/etc/passwd").is_err());
+        assert!(RaftUtils::snapshot_file_path("/ck-1", "../escape").is_err());
     }
 }

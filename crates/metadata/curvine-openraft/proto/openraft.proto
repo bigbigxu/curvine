@@ -59,9 +59,7 @@ message ApplyStateProto {
 message SnapshotFileInfoProto {
     string path = 1;
     uint64 mtime = 2;
-    uint64 ctime = 3;
     uint64 len = 4;
-    uint64 checksum = 5;
 }
 
 message SnapshotFileListProto {

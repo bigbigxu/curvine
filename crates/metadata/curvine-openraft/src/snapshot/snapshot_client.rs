@@ -75,14 +75,6 @@ impl SnapshotClient {
         Ok(rep)
     }
 
-    pub async fn close_file(&self, seq_id: i32) -> LabResult<()> {
-        let msg = self.message(RequestStatus::Complete, seq_id).build();
-
-        let rep = self.client.rpc(msg).await?;
-        rep.check_error_ext::<LabError>()?;
-        Ok(())
-    }
-
     pub fn file_len(&self) -> u64 {
         self.file.len
     }

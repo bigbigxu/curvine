@@ -26,7 +26,9 @@ use curvine_rocksdb::DBConf;
 use curvine_rocksdb::DBEngine;
 use curvine_rocksdb::RocksUtils;
 use curvine_rocksdb::WriteBatch;
+use curvine_runtime::common::TimeSpent;
 use curvine_runtime::sync::ArcRwLock;
+use log::{debug, info};
 use openraft_core::entry::RaftEntry;
 use openraft_core::storage::IOFlushed;
 use openraft_core::storage::RaftLogReader;
@@ -146,8 +148,34 @@ impl RocksLogStore {
         Ok(snapshots)
     }
 
-    fn save_snapshot_to(db: &DBEngine, snapshot: &StoredSnapshot) -> LabResult<()> {
+    pub(crate) fn save_snapshot_to(db: &DBEngine, snapshot: &StoredSnapshot) -> LabResult<()> {
         Self::save_from(db, Self::snapshot_key(snapshot.index()), snapshot)
+    }
+
+    pub(crate) fn purge_snapshots_from(
+        db: &DBEngine,
+        keep: usize,
+    ) -> LabResult<Vec<StoredSnapshot>> {
+        let keep = keep.max(1);
+        let mut records = Vec::new();
+        for item in db.prefix_scan(Self::META_CF, Self::SNAPSHOT_PREFIX)? {
+            let (key, value) = item?;
+            records.push((key.to_vec(), StoredSnapshot::decode(&value)?));
+        }
+
+        let first_kept = records.len().saturating_sub(keep);
+        if first_kept == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut dropped = Vec::new();
+        let mut batch = WriteBatch::new(db);
+        for (key, stored) in records.into_iter().take(first_kept) {
+            dropped.push(stored);
+            batch.delete_cf(Self::META_CF, key)?;
+        }
+        batch.commit_and_flush_wal(true)?;
+        Ok(dropped)
     }
 
     fn log_key(index: u64) -> [u8; 8] {
@@ -358,11 +386,7 @@ impl RocksLogStore {
         }
 
         let mut batch = WriteBatch::new(db);
-        batch.put_cf(
-            Self::META_CF,
-            Self::LAST_PURGED_KEY,
-            log_id.encode()?,
-        )?;
+        batch.put_cf(Self::META_CF, Self::LAST_PURGED_KEY, log_id.encode()?)?;
         let moves_last = last_log.is_none_or(|last| last.index < target);
         if moves_last {
             batch.put_cf(Self::META_CF, Self::LAST_LOG_KEY, log_id.encode()?)?;
@@ -510,6 +534,7 @@ impl RaftLogStorage<Config> for RocksLogStore {
             let state = self.state.read();
             (state.last_log, state.last_purged)
         };
+        let truncate_at = last_log_id.map(|log_id| log_id.index);
         let db = self.db.clone();
         let state = self.state.clone();
         spawn_blocking(move || -> LabResult<()> {
@@ -519,6 +544,7 @@ impl RaftLogStorage<Config> for RocksLogStore {
         })
         .await
         .map_err(io::Error::other)??;
+        debug!("journal truncated after index {:?}", truncate_at);
         Ok(())
     }
 
@@ -527,22 +553,35 @@ impl RaftLogStorage<Config> for RocksLogStore {
             let state = self.state.read();
             (state.last_purged, state.last_log)
         };
+        let old_floor = last_purged.map(|log_id| log_id.index);
         let db = self.db.clone();
         let state = self.state.clone();
-        spawn_blocking(move || -> LabResult<()> {
-            if let Some((new_purged, new_last)) =
+        let spend = TimeSpent::new();
+        let purged = spawn_blocking(move || -> LabResult<Option<LogId>> {
+            let Some((new_purged, new_last)) =
                 Self::save_purge(&db, log_id, last_purged, last_log)?
-            {
-                let mut state = state.write();
-                state.last_purged = Some(new_purged);
-                if let Some(new_last) = new_last {
-                    state.last_log = Some(new_last);
-                }
+            else {
+                return Ok(None);
+            };
+            let mut state = state.write();
+            state.last_purged = Some(new_purged);
+            if let Some(new_last) = new_last {
+                state.last_log = Some(new_last);
             }
-            Ok(())
+            Ok(Some(new_purged))
         })
         .await
         .map_err(io::Error::other)??;
+
+        if let Some(new_purged) = purged {
+            info!(
+                "journal purged: entries {}..={} removed, last_purged -> {}, cost {} ms",
+                old_floor.unwrap_or(0),
+                new_purged.index,
+                new_purged.index,
+                spend.used_ms()
+            );
+        }
         Ok(())
     }
 }
@@ -556,9 +595,23 @@ impl LogStore for RocksLogStore {
             .map_err(LabError::other)?
     }
 
+    async fn latest_snapshot(&self) -> LabResult<Option<StoredSnapshot>> {
+        let db = self.db.clone();
+        spawn_blocking(move || Self::latest_snapshot_from(&db))
+            .await
+            .map_err(LabError::other)?
+    }
+
     async fn read_snapshots(&self) -> LabResult<Vec<StoredSnapshot>> {
         let db = self.db.clone();
         spawn_blocking(move || Self::read_snapshots_from(&db))
+            .await
+            .map_err(LabError::other)?
+    }
+
+    async fn purge_snapshots(&self, keep: usize) -> LabResult<Vec<StoredSnapshot>> {
+        let db = self.db.clone();
+        spawn_blocking(move || Self::purge_snapshots_from(&db, keep))
             .await
             .map_err(LabError::other)?
     }
@@ -572,11 +625,11 @@ mod tests {
 
     use super::*;
     use crate::codec::SnapshotProto;
+    use crate::log::LogStore;
     use crate::types::ApplyState;
     use crate::types::LabNode;
     use crate::types::SnapshotData;
     use crate::types::SnapshotFileList;
-    use crate::log::LogStore;
     use curvine_runtime::common::Utils;
     use openraft_core::entry::EntryPayload;
     use openraft_core::type_config::alias::LeaderIdOf;
@@ -899,6 +952,25 @@ mod tests {
                 .last_log_id,
             Some(log_id_term(9, 2))
         );
+    }
+
+    #[tokio::test]
+    async fn purge_snapshots_keeps_the_newest_saved_generations() {
+        let store = open("snapshot-purge", true);
+        for index in [3, 5, 8] {
+            store.save_snapshot(&stored_snapshot(index)).await.unwrap();
+        }
+
+        let removed = store.purge_snapshots(2).await.unwrap();
+        let indices: Vec<u64> = store
+            .read_snapshots()
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.index())
+            .collect();
+        assert_eq!(indices, vec![5, 8]);
+        assert_eq!(removed, vec![stored_snapshot(3)]);
     }
 
     #[tokio::test]

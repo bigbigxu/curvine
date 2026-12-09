@@ -19,4 +19,5 @@ mod kv_state_machine;
 pub use kv_state_machine::{KVStateMachine, RocksSnapshotBuilder};
 
 mod state_machine;
+
 pub use state_machine::StateMachine;

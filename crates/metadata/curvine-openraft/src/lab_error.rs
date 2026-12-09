@@ -15,9 +15,12 @@
 use std::collections::BTreeSet;
 use std::io;
 
+use crate::types::LabNode;
+use crate::types::LabTypeConfig;
 use bytes::{BufMut, BytesMut};
-use openraft_core::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use curvine_core_error::{CommonError, ErrorExt};
+use curvine_io::IOError;
+use openraft_core::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
 use openraft_core::errors::ForwardReason;
@@ -26,11 +29,9 @@ use openraft_core::errors::Infallible;
 use openraft_core::errors::InitializeError;
 use openraft_core::errors::LinearizableReadError;
 use openraft_core::errors::RaftError;
+use openraft_core::metrics::WaitError;
 use openraft_core::type_config::alias::NodeIdOf;
 use openraft_core::StorageError;
-use curvine_io::IOError;
-use crate::types::LabNode;
-use crate::types::LabTypeConfig;
 
 type Config = LabTypeConfig;
 
@@ -208,6 +209,15 @@ impl From<LinearizableReadError<Config>> for LabError {
 impl From<InitializeError<Config>> for LabError {
     fn from(value: InitializeError<Config>) -> Self {
         Self::other(value)
+    }
+}
+
+impl From<WaitError> for LabError {
+    fn from(value: WaitError) -> Self {
+        match value {
+            WaitError::Timeout(..) => Self::other(value),
+            WaitError::ShuttingDown => Self::Raft(Fatal::Stopped),
+        }
     }
 }
 
@@ -454,16 +464,12 @@ mod tests {
     #[test]
     fn remote_error_backs_off() {
         let error = LabError::other("raft stopped");
-        assert!(matches!(
-            error.into_rpc_error(2),
-            RPCError::Unreachable(_)
-        ));
+        assert!(matches!(error.into_rpc_error(2), RPCError::Unreachable(_)));
     }
 
     #[test]
     fn rpc_error_passes_through() {
-        let error =
-            LabError::RPC(RPCError::Unreachable(Unreachable::from_string("stopped")));
+        let error = LabError::RPC(RPCError::Unreachable(Unreachable::from_string("stopped")));
         let rpc = error.into_rpc_error(2);
 
         assert!(matches!(rpc, RPCError::Unreachable(e) if e.to_string().contains("stopped")));

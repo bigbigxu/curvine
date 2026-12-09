@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use curvine_config::JournalConf;
 use curvine_core_error::err_ext;
@@ -21,13 +22,16 @@ use openraft_core::async_runtime::WatchReceiver;
 use openraft_core::base::BoxFuture;
 use openraft_core::errors::{InitializeError, RaftError};
 use openraft_core::network::NetSnapshot;
+use openraft_core::raft::linearizable_read::Linearizer;
 use openraft_core::storage::RaftStateMachine;
-use openraft_core::{OptionalSend, RaftMetrics, RaftNetworkFactory};
+use openraft_core::{LinearizerOption, OptionalSend, RaftMetrics, RaftNetworkFactory, ReadPolicy};
 
 use crate::conf::JournalConfExt;
 use crate::log::LogStore;
 use crate::state_machine::StateMachine;
-use crate::{Config, LabCommand, LabError, LabNode, LabResponse, LabResult, LabRaft};
+use crate::{
+    Config, LabCommand, LabError, LabNode, LabRaft, LabResponse, LabResult, ReadAuthorization,
+};
 
 /// A Raft node assembled from a log store, a state machine and a network.
 ///
@@ -57,12 +61,12 @@ where
     ) -> LabResult<Self>
     where
         N: RaftNetworkFactory<Config>,
-        N::Network: NetSnapshot<Config, SnapshotData = <SM as RaftStateMachine<Config>>::SnapshotData>,
+        N::Network:
+            NetSnapshot<Config, SnapshotData = <SM as RaftStateMachine<Config>>::SnapshotData>,
     {
         let id = conf.node_id()?;
         let raft_conf = conf.openraft_config()?;
-        let raft = LabRaft::build(id, Arc::new(raft_conf), network, log_store.clone(), sm)
-            .await?;
+        let raft = LabRaft::build(id, Arc::new(raft_conf), network, log_store.clone(), sm).await?;
         Ok(Self {
             id,
             conf,
@@ -85,6 +89,12 @@ where
 
     pub fn run(&self) {
         self.raft.run();
+    }
+
+    pub async fn start(&self, timeout: Duration) -> LabResult<u64> {
+        self.raft.run();
+        self.initialize().await?;
+        self.wait_leader(timeout).await
     }
 
     /// Pause or resume automatic elections on a running node. The recovery
@@ -130,11 +140,74 @@ where
             Err(error) => Err(error.into()),
         }
     }
-    
+
+    /// Wait until this node has seen a leader and return its id.
+    pub async fn wait_leader(&self, timeout: Duration) -> LabResult<u64> {
+        let metrics = self
+            .raft
+            .wait(Some(timeout))
+            .metrics(|m| m.current_leader.is_some(), "current_leader is set")
+            .await?;
+        Ok(metrics
+            .current_leader
+            .expect("metrics predicate checked current_leader"))
+    }
+
+    /// Wait until this node is leader and a quorum has acknowledged it.
+    pub async fn wait_leader_ready(&self, timeout: Duration) -> LabResult<()> {
+        self.raft
+            .wait(Some(timeout))
+            .leader_with_quorum_acked(None, "leader quorum ack")
+            .await?;
+        Ok(())
+    }
+
+    /// Authorize one linearizable read on this node; the node must be the
+    /// leader.
+    ///
+    /// `wait` bounds how long the authorization waits for a qualifying quorum
+    /// acknowledgement. It replaces the policy's default wait, so
+    /// `ReadPolicy::LeaseRead` fails fast only with `Duration::ZERO`.
+    pub async fn authorize_read(
+        &self,
+        policy: ReadPolicy,
+        wait: Duration,
+    ) -> LabResult<ReadAuthorization> {
+        let option = LinearizerOption::from(policy).with_wait_timeout(wait);
+        let linearizer = self.raft.get_read_linearizer(option).await?;
+        Ok(ReadAuthorization {
+            node_id: *linearizer.node_id(),
+            noop_log_id: *linearizer.noop_log_id(),
+            committed: linearizer.committed().copied(),
+            applied: linearizer.applied().copied(),
+        })
+    }
+
+    /// Wait until this node's state machine applies the boundary of `auth`.
+    /// Reads of the local state machine are linearizable for that
+    /// authorization once this returns.
+    pub async fn wait_read_ready(
+        &self,
+        auth: ReadAuthorization,
+        timeout: Duration,
+    ) -> LabResult<()> {
+        let linearizer =
+            Linearizer::new(auth.node_id, auth.noop_log_id, auth.committed, auth.applied);
+        match linearizer
+            .try_await_ready(&self.raft, Some(timeout))
+            .await?
+        {
+            Ok(_) => Ok(()),
+            Err(state) => Err(LabError::other(format!(
+                "state machine not ready for read {state} within {timeout:?}"
+            ))),
+        }
+    }
+
     pub async fn trigger_snapshot(&self) -> LabResult<()> {
         Ok(self.raft.trigger().snapshot().await?)
     }
-    
+
     pub async fn allow_next_revert(&self, to: u64) -> LabResult<()> {
         match self.raft.trigger().allow_next_revert(&to, true).await? {
             Ok(()) => Ok(()),

@@ -224,9 +224,7 @@ impl ProtoUtils {
         SnapshotFileInfoProto {
             path: info.path.clone(),
             mtime: info.mtime,
-            ctime: info.ctime,
             len: info.len,
-            checksum: info.checksum,
         }
     }
 
@@ -234,9 +232,7 @@ impl ProtoUtils {
         SnapshotFileInfo {
             path: proto.path,
             mtime: proto.mtime,
-            ctime: proto.ctime,
             len: proto.len,
-            checksum: proto.checksum,
         }
     }
 

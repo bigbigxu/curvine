@@ -14,11 +14,11 @@
 
 use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
+pub mod codec;
 pub mod log;
-pub mod state_machine;
 pub mod rpc;
 pub mod snapshot;
-pub mod codec;
+pub mod state_machine;
 
 mod raft_node;
 pub use raft_node::RaftNode;
