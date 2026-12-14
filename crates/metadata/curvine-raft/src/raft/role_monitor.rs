@@ -31,6 +31,7 @@ pub enum RoleState {
 }
 
 // Asynchronous Task Status Monitor.
+#[derive(Clone)]
 pub struct RoleMonitor {
     state: StateMonitor,
     follower_readiness: FollowerReadinessMonitor,
@@ -60,6 +61,14 @@ impl RoleMonitor {
                 self.state.advance_state(now, false);
             }
         }
+    }
+
+    /// Publish a role observed outside raft-rs, e.g. from openraft metrics.
+    ///
+    /// Every transition is broadcast, because a listener that waits for the
+    /// first role has no earlier state to fall back on.
+    pub fn advance_role_state(&self, role: RoleState) {
+        self.state.advance_state(role, true);
     }
 
     /// Read/write handle shared with the journal FSM and master RPC layer.
@@ -119,11 +128,15 @@ impl RoleStateListener {
     // Wait for the node to become a leader or follower.
     pub async fn wait_role(&mut self) -> CommonResult<()> {
         loop {
-            let cur = RoleState::from(self.0.next_state().await?);
+            // The role may have been published before this listener subscribed,
+            // and the broadcast channel keeps no history.
+            let cur = RoleState::from(self.0.current());
             if cur == RoleState::Leader || cur == RoleState::Follower {
                 return Ok(());
-            } else {
-                continue;
+            }
+            let next = RoleState::from(self.0.next_state().await?);
+            if next == RoleState::Leader || next == RoleState::Follower {
+                return Ok(());
             }
         }
     }

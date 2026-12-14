@@ -116,6 +116,25 @@ impl JournalWriter {
         Ok(())
     }
 
+    /// Record an entry the applier already installed. Unlike [`Self::send`]
+    /// the entry was never pre-applied, so a replaying node has to install it.
+    pub fn log_installed(&self, fs_dir: &FsDir, entry: JournalEntry) -> FsResult<()> {
+        if self.enable {
+            self.send_inner(entry, None)?;
+            self.note_installed(fs_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Count one entry installed through consensus towards the periodic leader
+    /// snapshot. Nothing is sent: the batch is already in the log.
+    pub fn note_installed(&self, fs_dir: &FsDir) -> FsResult<()> {
+        if self.enable {
+            self.maybe_emit_snapshot(fs_dir)?;
+        }
+        Ok(())
+    }
+
     fn maybe_emit_snapshot(&self, fs_dir: &FsDir) -> FsResult<()> {
         if !self.leader_create_snapshot {
             return Ok(());
@@ -476,25 +495,6 @@ impl JournalWriter {
             dst_path: dst_path.as_ref().to_string(),
         };
         self.send(fs_dir, JournalEntry::Link(entry))
-    }
-
-    pub fn log_ufs_applied(&self, op_id: u64, term: u64, index: u64) -> FsResult<()> {
-        if !self.enable {
-            return Ok(());
-        }
-
-        let entry = UfsAppliedEntry {
-            op_id,
-            rpc_id: 0,
-            term,
-            index,
-        };
-        self.metrics.journal_queue_len.inc();
-        // The UFS watermark is advanced by the replayer, never by a handler
-        // mutation, so it must always be replayed and carries no epoch.
-        self.sender.send((JournalEntry::UfsApplied(entry), None))?;
-
-        Ok(())
     }
 
     /// Journal the removal of one client's writer marker (#1880).

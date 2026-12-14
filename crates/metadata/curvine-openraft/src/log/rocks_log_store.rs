@@ -692,6 +692,7 @@ mod tests {
                 apply_state: ApplyState {
                     applied: Some(log_id_term(index, term)),
                     ufs_applied: Some(log_id_term(index, term)),
+                    op_id: 0,
                 },
             },
         }

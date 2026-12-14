@@ -44,6 +44,13 @@ impl MountManager {
         }
     }
 
+    /// The table the applier installs mount entries into. The applier holds
+    /// this instead of the manager: the manager owns the filesystem, and the
+    /// filesystem owns the mutator that owns the applier.
+    pub fn mount_table(&self) -> &Arc<MountTable> {
+        &self.mount_table
+    }
+
     /// recovery mount points from store
     pub fn restore(&self) -> FsResult<()> {
         self.mount_table.restore()

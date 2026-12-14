@@ -97,6 +97,10 @@ pub struct ReadAuthorization {
 pub struct ApplyState {
     pub applied: Option<LogId>,
     pub ufs_applied: Option<LogId>,
+    /// The application id allocator's watermark at `applied`. A state machine
+    /// that allocates ids from it restores the allocator on install, so ids
+    /// stay unique across a snapshot transfer.
+    pub op_id: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

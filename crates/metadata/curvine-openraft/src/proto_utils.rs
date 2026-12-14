@@ -210,6 +210,7 @@ impl ProtoUtils {
         ApplyStateProto {
             applied: apply_state.applied.as_ref().map(Self::log_id_to_proto),
             ufs_applied: apply_state.ufs_applied.as_ref().map(Self::log_id_to_proto),
+            op_id: apply_state.op_id,
         }
     }
 
@@ -217,6 +218,7 @@ impl ProtoUtils {
         Ok(ApplyState {
             applied: proto.applied.map(Self::log_id_from_proto).transpose()?,
             ufs_applied: proto.ufs_applied.map(Self::log_id_from_proto).transpose()?,
+            op_id: proto.op_id,
         })
     }
 

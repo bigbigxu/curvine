@@ -54,6 +54,7 @@ message StoredMembershipProto {
 message ApplyStateProto {
     LogIdProto applied = 1;
     LogIdProto ufs_applied = 2;
+    uint64 op_id = 3;
 }
 
 message SnapshotFileInfoProto {

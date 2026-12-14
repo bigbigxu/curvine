@@ -13,7 +13,12 @@
 // limitations under the License.
 
 use crate::master::fs::{BlockInodeState, DeleteResult, ReplicaRole, WorkerManager};
-use crate::master::journal::{JournalEntry, JournalWriter};
+use crate::master::journal::{
+    AddBlockEntry, CacheInvalidationEntry, CompleteFileEntry, CreateFileEntry, DeleteEntry,
+    FreeEntry, JournalEntry, JournalWriter, LinkEntry, MkdirEntry, MountEntry, OverWriteFileEntry,
+    ReleaseWriterEntry, RenameEntry, ReopenFileEntry, SetAttrEntry, SetLocksEntry, SymlinkEntry,
+    TrashPurgeEntry, UfsAppliedEntry, UnMountEntry,
+};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::InodeView::{Dir, File, FileEntry};
 use crate::master::meta::inode::*;
@@ -27,8 +32,8 @@ use curvine_error::FsResult;
 use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
-    FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
-    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
+    FileType, FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo,
+    RenameFlags, SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::AtomicCounter;
@@ -247,6 +252,806 @@ impl FsDir {
 
     pub fn get_ttl_bucket_list(&self) -> Arc<TtlBucketList> {
         self.store.get_ttl_bucket_list()
+    }
+
+    /// Plan every directory `inp` still misses, outermost first.
+    ///
+    /// Unlike `plan_parent_dirs` this also plans the last component, so a
+    /// caller that must guarantee a directory exists gets one entry per
+    /// missing level in install order. Intermediate levels take the parent
+    /// options, exactly like `mkdir` splits the request.
+    pub(crate) fn plan_missing_dirs(
+        &self,
+        inp: &InodePath,
+        opts: &MkdirOpts,
+    ) -> FsResult<Vec<MkdirEntry>> {
+        let mut group = match inp.get_inode(inp.existing_len() as i32 - 1) {
+            Some(parent) if parent.is_dir() => Self::setgid_group(parent.as_ref()),
+            Some(_) => {
+                return err_box!(
+                    "Parent path is not a directory: {}",
+                    inp.get_valid_parent_path()
+                )
+            }
+            None => {
+                return err_box!("Parent path not exists: {}", inp.get_valid_parent_path())
+            }
+        };
+
+        let mut entries = Vec::new();
+        for pos in inp.existing_len()..inp.len() {
+            let last = pos + 1 == inp.len();
+            let mut opts = if last {
+                opts.clone()
+            } else {
+                opts.parent_opts()
+            };
+            if let Some(group) = group {
+                opts.group = group;
+                opts.mode |= MODE_SETGID;
+            }
+
+            let dir = InodeDir::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
+            group = Self::setgid_group_of_dir(&dir);
+            entries.push(MkdirEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: inp.get_path(pos + 1),
+                dir,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    /// Plan the next missing directory on `path` without mutating anything.
+    ///
+    /// Planning only validates and allocates ids, so a proposal that never
+    /// commits leaves the tree untouched; the entry is installed by `apply`.
+    pub fn plan_mkdir(&self, path: &str, mut opts: MkdirOpts) -> FsResult<MkdirEntry> {
+        let inp = InodePath::resolve(self.root_ptr(), path, &self.store)?;
+        if inp.is_full() || inp.is_root() {
+            return err_ext!(FsError::file_exists(path));
+        }
+
+        if let Some(group) = Self::setgid_parent_group(&inp)? {
+            opts.group = group;
+            opts.mode |= MODE_SETGID;
+        }
+
+        let dir = InodeDir::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
+        Ok(MkdirEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            path: inp.get_path(inp.existing_len() + 1),
+            dir,
+        })
+    }
+
+    fn setgid_group(inode: &InodeView) -> Option<String> {
+        match inode.acl() {
+            Ok(acl) if acl.mode & MODE_SETGID != 0 => Some(acl.group.clone()),
+            _ => None,
+        }
+    }
+
+    fn setgid_group_of_dir(dir: &InodeDir) -> Option<String> {
+        if dir.features.acl.mode & MODE_SETGID != 0 {
+            Some(dir.features.acl.group.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Plan the parent directories `inp` still misses, outermost first, and
+    /// report the setgid group the deepest parent hands down.
+    ///
+    /// Mirrors `create_parent_dir`: every component between the deepest
+    /// existing ancestor and the last one becomes its own `Mkdir` entry, so
+    /// install creates them in order. The tree is not touched, and a parent
+    /// that is not a directory fails here instead of at apply time.
+    fn plan_parent_dirs(
+        &self,
+        inp: &InodePath,
+        opts: &MkdirOpts,
+    ) -> FsResult<(Vec<MkdirEntry>, Option<String>)> {
+        let parent = match inp.get_inode(inp.existing_len() as i32 - 1) {
+            Some(v) if v.is_dir() => v,
+            Some(_) => {
+                return err_box!(
+                    "Parent path is not a directory: {}",
+                    inp.get_valid_parent_path()
+                )
+            }
+            None => return err_box!("Parent path not exists: {}", inp.get_valid_parent_path()),
+        };
+
+        let mut group = Self::setgid_group(parent.as_ref());
+        let mut entries = Vec::new();
+        for pos in inp.existing_len()..inp.len() - 1 {
+            let mut opts = opts.clone();
+            if let Some(group) = group {
+                opts.group = group;
+                opts.mode |= MODE_SETGID;
+            }
+
+            let dir = InodeDir::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
+            group = Self::setgid_group_of_dir(&dir);
+            entries.push(MkdirEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: inp.get_path(pos + 1),
+                dir,
+            });
+        }
+
+        Ok((entries, group))
+    }
+
+    /// Plan a file creation together with the parent directories it needs.
+    pub fn plan_create_file(
+        &self,
+        inp: &InodePath,
+        mut opts: CreateFileOpts,
+    ) -> FsResult<Vec<JournalEntry>> {
+        if inp.get_last_inode().is_some() {
+            return err_ext!(FsError::file_exists(inp.path()));
+        }
+
+        let (parents, group) = self.plan_parent_dirs(inp, &opts.dir_opts())?;
+        if let Some(group) = group {
+            opts.group = group;
+        }
+
+        let file = InodeFile::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
+        let mut entries: Vec<JournalEntry> = parents.into_iter().map(JournalEntry::Mkdir).collect();
+        entries.push(JournalEntry::CreateFile(CreateFileEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            path: inp.canonical_path().to_string(),
+            file,
+        }));
+        Ok(entries)
+    }
+
+    /// Plan an append open. The entry carries the whole post-state inode, so
+    /// replay reproduces the writer marker without consulting the leader.
+    pub fn plan_reopen_file(
+        &self,
+        inp: &InodePath,
+        client_name: impl AsRef<str>,
+    ) -> FsResult<(ReopenFileEntry, FileStatus)> {
+        let inode_ptr = match inp.get_last_inode() {
+            None => return err_ext!(FsError::file_not_found(inp.path())),
+            Some(v) => v,
+        };
+
+        let mut inode = match inode_ptr.as_ref() {
+            File(..) => inode_ptr.as_ref().clone(),
+            Dir(..) => {
+                let err_msg = format!("Cannot append to already exists {} directory", inp.path());
+                return err_ext!(FsError::file_exists(err_msg));
+            }
+            FileEntry(..) => {
+                return err_box!("FileEntry is not supported");
+            }
+        };
+
+        inode.as_file_mut()?.reopen(client_name);
+        let status = inode.to_file_status(inp.path())?;
+
+        Ok((
+            ReopenFileEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: inp.canonical_path().to_string(),
+                file: inode.as_file_ref()?.clone(),
+            },
+            status,
+        ))
+    }
+
+    /// Plan an overwrite. The blocks the old content still occupies are
+    /// reported to the caller, which reclaims them on the workers.
+    pub fn plan_overwrite_file(
+        &self,
+        inp: &InodePath,
+        opts: CreateFileOpts,
+    ) -> FsResult<(OverWriteFileEntry, DeleteResult)> {
+        let op_ms = LocalTime::mills() as i64;
+        let mut delete_result = DeleteResult::new();
+
+        let inode = match inp.get_last_inode() {
+            Some(inode) => inode,
+            None => return err_ext!(FsError::file_not_found(inp.path())),
+        };
+        if !inode.is_file() {
+            return err_box!("Path is not a file: {}", inp.path());
+        }
+
+        let mut file = inode.as_ref().as_file_ref()?.clone();
+        for block_meta in &file.blocks {
+            if let Ok(locations) = self.get_block_locations(block_meta.id) {
+                delete_result.blocks.insert(block_meta.id, locations);
+            }
+        }
+        file.overwrite(opts, op_ms);
+
+        Ok((
+            OverWriteFileEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: inp.canonical_path().to_string(),
+                file,
+            },
+            delete_result,
+        ))
+    }
+
+    /// Plan one more block for a writer.
+    ///
+    /// The entry carries the block list only, so the block sequence the planner
+    /// consumed is recovered from the installed blocks by the applier.
+    pub fn plan_acquire_new_block(
+        &self,
+        path: impl AsRef<str>,
+        inode: &InodePtr,
+        commit_blocks: Vec<CommitBlock>,
+        choose_workers: &[WorkerAddress],
+        file_len: i64,
+    ) -> FsResult<(AddBlockEntry, ExtendedBlock)> {
+        let mut file = inode.as_ref().as_file_ref()?.clone();
+
+        // Writes append one block at a time, so the resize guard alone would let
+        // a file truncated to the block cap grow past it. Reject before the
+        // completion/add mutations so the inode stays a legal journal entry.
+        if file.blocks.len() as i64 >= MAX_FILE_BLOCKS || file_len >= MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(file_len));
+        }
+
+        let new_block_id = file.next_block_id()?;
+        file.complete(file_len, &commit_blocks, "", true)?;
+        file.add_block(BlockMeta::with_pre(new_block_id, choose_workers));
+
+        let block = ExtendedBlock {
+            id: new_block_id,
+            len: 0,
+            storage_type: file.storage_policy.storage_type,
+            file_type: file.file_type,
+            alloc_opts: None,
+        };
+
+        Ok((
+            AddBlockEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: path.as_ref().to_string(),
+                blocks: file.blocks.clone(),
+                commit_block: commit_blocks,
+            },
+            block,
+        ))
+    }
+
+    /// Plan a write completion. The entry carries the whole post-state inode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_complete_file(
+        &self,
+        path: impl AsRef<str>,
+        inode: &InodePtr,
+        len: i64,
+        commit_block: Vec<CommitBlock>,
+        client_name: impl AsRef<str>,
+        only_flush: bool,
+        set_attr_opts: Option<SetAttrOpts>,
+        release_block_id: Option<i64>,
+    ) -> FsResult<(CompleteFileEntry, Option<BlockMeta>)> {
+        let mut view = inode.as_ref().clone();
+        let id = view.id();
+        let released = {
+            let file = view.as_file_mut()?;
+            // After `complete` validated the length, so a rejected request keeps
+            // the block. The journaled CompleteFile entry carries the shrunk list.
+            file.complete(len, &commit_block, client_name, only_flush)?;
+            release_block_id.and_then(|v| file.release_unwritten_block(v))
+        };
+
+        // Only apply set_attr_opts on real complete/close, not on flush.
+        // Flush semantics should remain narrow (durability only).
+        if !only_flush {
+            if let Some(mut opts) = set_attr_opts {
+                Self::check_not_internal_x_attr(&opts)?;
+                Self::normalize_internal_x_attrs(&mut opts);
+                view.set_attr(opts)?;
+            }
+        }
+
+        self.evictor.on_access(id);
+
+        Ok((
+            CompleteFileEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: path.as_ref().to_string(),
+                file: view.as_file_ref()?.clone(),
+                commit_blocks: commit_block,
+            },
+            released,
+        ))
+    }
+
+    /// Plan a resize. A resize that keeps the length is not journaled at all.
+    pub fn plan_resize(
+        &self,
+        audit_path: &str,
+        inode: &InodePtr,
+        opts: FileAllocOpts,
+    ) -> FsResult<(Option<CompleteFileEntry>, DeleteResult)> {
+        let mut view = inode.as_ref().clone();
+        let mut del_res = DeleteResult::new();
+
+        let changed = {
+            let file = view.as_file_mut()?;
+            if file.len == opts.len {
+                false
+            } else {
+                let del_blocks = file.resize(opts.clone())?;
+                file.complete(file.len, &[], "", true)?;
+                for meta in del_blocks {
+                    // Listed even with no location.
+                    del_res.blocks.insert(meta.id, self.get_locations(&meta)?);
+                }
+                true
+            }
+        };
+
+        if !changed {
+            return Ok((None, del_res));
+        }
+
+        Ok((
+            Some(CompleteFileEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: audit_path.to_string(),
+                file: view.as_file_ref()?.clone(),
+                commit_blocks: vec![],
+            }),
+            del_res,
+        ))
+    }
+
+    /// Plan a worker assignment. Nothing is journaled when the block already
+    /// carries every requested worker.
+    pub fn plan_assign_worker(
+        &self,
+        audit_path: &str,
+        inode: &InodePtr,
+        block_id: i64,
+        workers: &[WorkerAddress],
+    ) -> FsResult<(Option<AddBlockEntry>, ExtendedBlock)> {
+        let mut view = inode.as_ref().clone();
+        let file = view.as_file_mut()?;
+
+        let block = file.search_block_mut_check(block_id)?;
+        let assigned = block.assign_worker(workers);
+        let block = ExtendedBlock {
+            id: block.id,
+            len: block.len as i64,
+            alloc_opts: block.alloc_opts.clone(),
+            storage_type: file.storage_policy.storage_type,
+            file_type: file.file_type,
+        };
+
+        if !assigned {
+            return Ok((None, block));
+        }
+
+        Ok((
+            Some(AddBlockEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                path: audit_path.to_string(),
+                blocks: file.blocks.clone(),
+                commit_block: vec![],
+            }),
+            block,
+        ))
+    }
+
+    /// Plan a rename, an exchange, or a trash/restore move.
+    ///
+    /// The replaced destination is removed by install, so the blocks it
+    /// released are not reported here.
+    pub fn plan_rename(
+        &self,
+        src_inp: &InodePath,
+        dst_inp: &InodePath,
+        flags: RenameFlags,
+        op_ms: i64,
+    ) -> FsResult<RenameEntry> {
+        let src_inode = match src_inp.get_last_inode() {
+            None => return err_ext!(FsError::file_not_found(src_inp.path())),
+            Some(v) => v,
+        };
+        let dst_inode = dst_inp.get_last_inode();
+
+        let (src_inode_id, dst_inode_id) = if flags.exchange_mode() {
+            let dst_inode = match dst_inode {
+                None => return err_ext!(FsError::file_not_found(dst_inp.path())),
+                Some(v) => v,
+            };
+            (src_inode.id(), dst_inode.id())
+        } else {
+            if let Some(dst_inode) = &dst_inode {
+                let src_is_file = src_inode.is_file();
+                let dst_is_file = dst_inode.is_file();
+                if flags.no_replace() {
+                    return err_ext!(FsError::file_exists(dst_inp.path()));
+                }
+                if src_is_file && !dst_is_file {
+                    return err_ext!(FsError::is_a_directory(dst_inp.path()));
+                }
+                if !src_is_file && dst_is_file {
+                    return err_ext!(FsError::not_a_directory(dst_inp.path()));
+                }
+                if !src_is_file && !dst_is_file && !dst_inp.is_empty_dir() {
+                    return err_ext!(FsError::dir_not_empty(dst_inp.path()));
+                }
+            }
+            (0, 0)
+        };
+
+        Ok(RenameEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            src: src_inp.canonical_path().to_string(),
+            dst: dst_inp.canonical_path().to_string(),
+            mtime: op_ms,
+            flags: flags.value(),
+            src_inode_id,
+            dst_inode_id,
+        })
+    }
+
+    pub fn plan_delete(
+        &self,
+        inp: &InodePath,
+        recursive: bool,
+        op_ms: i64,
+    ) -> FsResult<DeleteEntry> {
+        if inp.is_root() {
+            return err_box!("The root is not allowed to be deleted");
+        }
+
+        if inp.is_empty() || inp.get_last_inode().is_none() {
+            return err_ext!(FsError::file_not_found(inp.path()));
+        }
+
+        if !inp.is_empty_dir() && !recursive {
+            return err_ext!(FsError::dir_not_empty(inp.path()));
+        }
+
+        Ok(DeleteEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            path: inp.canonical_path().to_string(),
+            mtime: op_ms,
+        })
+    }
+
+    pub fn plan_free(&self, inp: &InodePath, recursive: bool, op_ms: i64) -> FsResult<FreeEntry> {
+        if inp.is_root() {
+            return err_box!("The root is not allowed to be free");
+        }
+
+        if inp.get_last_inode().is_none() {
+            return err_ext!(FsError::file_not_found(inp.path()));
+        }
+
+        Ok(FreeEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            path: inp.canonical_path().to_string(),
+            mtime: op_ms,
+            recursive,
+        })
+    }
+
+    /// Plan one bounded purge batch. An empty batch is not journaled.
+    pub fn plan_trash_purge(
+        &self,
+        entry: &str,
+        mtime: i64,
+        paths: Vec<String>,
+    ) -> Option<TrashPurgeEntry> {
+        if paths.is_empty() {
+            return None;
+        }
+
+        Some(TrashPurgeEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            entry: entry.to_string(),
+            mtime,
+            paths,
+        })
+    }
+
+    pub fn plan_mount(&self, info: MountInfo) -> MountEntry {
+        MountEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            info,
+        }
+    }
+
+    pub fn plan_bind_mount(&self, info: MountInfo) -> MountEntry {
+        MountEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            info,
+        }
+    }
+
+    pub fn plan_unmount(&self, id: u32) -> UnMountEntry {
+        UnMountEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            id,
+        }
+    }
+
+    pub fn plan_set_attr(&self, inp: &InodePath, mut opts: SetAttrOpts) -> FsResult<SetAttrEntry> {
+        if inp.get_last_inode().is_none() {
+            return err_ext!(FsError::file_not_found(inp.path()));
+        }
+
+        // Internal metadata is master-owned. Persist the operation timestamp in the
+        // journal so replay restores it without changing the bincode inode layout.
+        Self::normalize_internal_x_attrs(&mut opts);
+
+        Ok(SetAttrEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            path: inp.canonical_path().to_string(),
+            opts,
+        })
+    }
+
+    pub fn plan_symlink(
+        &self,
+        target: String,
+        link: &InodePath,
+        force: bool,
+        mode: u32,
+        owner: Option<String>,
+        group: Option<String>,
+    ) -> FsResult<SymlinkEntry> {
+        if link.get_inode(-2).is_none() {
+            return err_box!("Directory does not exist");
+        }
+
+        if let Some(v) = link.get_last_inode() {
+            if !v.is_link() || !force {
+                return err_ext!(FsError::file_exists(link.path()));
+            }
+        }
+
+        let new_inode = InodeFile::with_link(
+            self.next_inode_id()?,
+            LocalTime::mills() as i64,
+            target,
+            mode,
+            owner,
+            group,
+        );
+
+        Ok(SymlinkEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            link: link.canonical_path().to_string(),
+            new_inode,
+            force,
+        })
+    }
+
+    /// Plan a hard link, including the parent directories it needs.
+    pub fn plan_link(
+        &self,
+        src_path: &InodePath,
+        dst_path: &InodePath,
+    ) -> FsResult<Vec<JournalEntry>> {
+        let op_ms = LocalTime::mills() as i64;
+
+        match src_path.get_last_inode() {
+            Some(inode) => match inode.as_ref() {
+                // POSIX allows hard links to every non-directory inode,
+                // including fifo/socket/char/block nodes.
+                File(file) => {
+                    if file.file_type == FileType::Dir {
+                        return err_ext!(FsError::common("Cannot create link to directory"));
+                    }
+                }
+                FileEntry(_) => (),
+                Dir(_) => return err_ext!(FsError::common("Cannot create link to directory")),
+            },
+            None => return err_ext!(FsError::file_not_found(src_path.path())),
+        }
+
+        if dst_path.get_last_inode().is_some() {
+            return err_ext!(FsError::file_exists(dst_path.path()));
+        }
+
+        let (parents, _) = self.plan_parent_dirs(dst_path, &MkdirOpts::with_create(true))?;
+        let mut entries: Vec<JournalEntry> = parents.into_iter().map(JournalEntry::Mkdir).collect();
+        entries.push(JournalEntry::Link(LinkEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            mtime: op_ms,
+            src_path: src_path.canonical_path().to_string(),
+            dst_path: dst_path.canonical_path().to_string(),
+        }));
+        Ok(entries)
+    }
+
+    /// Plan a lock change. A request that leaves the stored table untouched is
+    /// not journaled, exactly as the live path skips it.
+    pub fn plan_set_lock(
+        &self,
+        inp: &InodePath,
+        lock: FileLock,
+        validity: &LockValidity,
+    ) -> FsResult<(Option<SetLocksEntry>, Option<FileLock>)> {
+        let inode = match inp.get_last_inode() {
+            Some(v) => v,
+            None => return err_ext!(FsError::file_not_found(inp.path())),
+        };
+
+        // `get_locks` returns an owned table decoded from the store, so
+        // mutating it here cannot reach the persisted state.
+        let mut meta = self.store.get_locks(inode.id())?;
+        let (conflict, changed) = meta.set_lock_with_change(lock, validity, LocalTime::mills());
+        if !changed {
+            return Ok((None, conflict));
+        }
+
+        Ok((
+            Some(SetLocksEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                ino: inode.id(),
+                locks: meta.to_vec(),
+            }),
+            conflict,
+        ))
+    }
+
+    /// Plan the removal of every session-owned lock of one client on an inode.
+    pub fn plan_release_client_locks(
+        &self,
+        ino: i64,
+        client_id: &str,
+    ) -> FsResult<Option<SetLocksEntry>> {
+        let meta = self.store.get_locks(ino)?;
+        let before = meta.to_vec();
+        let kept: Vec<FileLock> = before
+            .iter()
+            .filter(|lock| !(lock.session_owned && lock.client_id == client_id))
+            .cloned()
+            .collect();
+        if kept.len() == before.len() {
+            return Ok(None);
+        }
+
+        Ok(Some(SetLocksEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            ino,
+            locks: kept,
+        }))
+    }
+
+    /// Plan the removal of one client's writer marker. An inode that is gone,
+    /// or that this client does not hold, is not journaled.
+    pub fn plan_release_writer(
+        &self,
+        ino: i64,
+        client: &str,
+    ) -> FsResult<Option<ReleaseWriterEntry>> {
+        let Some(inode) = self.store.get_inode(ino, None)? else {
+            return Ok(None);
+        };
+
+        let held = match inode.as_file_ref() {
+            Ok(file) => file.writer_clients().iter().any(|v| v == client),
+            Err(_) => false,
+        };
+        if !held {
+            return Ok(None);
+        }
+
+        Ok(Some(ReleaseWriterEntry {
+            op_id: self.next_op_id(),
+            rpc_id: 0,
+            ino,
+            client: client.to_string(),
+        }))
+    }
+
+    /// Plan the invalidation of the Curvine cache copies that lost a block.
+    ///
+    /// The full inode metadata is recorded so followers apply the same state
+    /// transition without consulting their potentially stale locations.
+    pub(crate) fn plan_cache_invalidations(
+        &self,
+        block_ids: &[i64],
+    ) -> FsResult<(Option<CacheInvalidationEntry>, CacheInvalidationResult)> {
+        let inode_ids: HashSet<_> = block_ids.iter().map(|id| InodeId::get_id(*id)).collect();
+        let mut result = CacheInvalidationResult::default();
+        let mut changed_inodes = Vec::new();
+
+        for inode_id in inode_ids {
+            let Some(mut inode) = self.store.get_inode(inode_id, None)? else {
+                continue;
+            };
+            let File(file) = &mut inode else {
+                continue;
+            };
+
+            // Cache-mode load jobs use the Delete TTL action. Files in fs-mode
+            // use Free instead and retain their normal replica-recovery path.
+            if !file.storage_policy.both_exists()
+                || file.storage_policy.ttl_action != TtlAction::Delete
+            {
+                continue;
+            }
+
+            // One cache block with no replicas makes the cache copy unreadable.
+            let mut cache_unreadable = false;
+            for block in &file.blocks {
+                if self.store.get_block_locations(block.id)?.is_empty() {
+                    cache_unreadable = true;
+                    break;
+                }
+            }
+            if !cache_unreadable {
+                continue;
+            }
+
+            let locations = file.get_release_locs(&self.store)?;
+            result
+                .invalidated_block_ids
+                .extend(file.blocks.iter().map(|block| block.id));
+            if file.invalidate_cache() {
+                result.delete_result.blocks.extend(locations);
+                changed_inodes.push(inode);
+            }
+        }
+
+        if changed_inodes.is_empty() {
+            return Ok((None, result));
+        }
+
+        Ok((
+            Some(CacheInvalidationEntry {
+                op_id: self.next_op_id(),
+                rpc_id: 0,
+                inodes: changed_inodes,
+            }),
+            result,
+        ))
+    }
+
+    /// The UFS watermark is advanced by the replayer, never by a handler
+    /// mutation, so it carries the op id the caller already allocated.
+    pub fn plan_ufs_applied(&self, op_id: u64, term: u64, index: u64) -> UfsAppliedEntry {
+        UfsAppliedEntry {
+            op_id,
+            rpc_id: 0,
+            term,
+            index,
+        }
     }
 
     pub fn mkdir(&mut self, mut inp: InodePath, opts: MkdirOpts) -> FsResult<InodePath> {
@@ -1449,44 +2254,6 @@ impl FsDir {
         self.journal_writer.take_entries()
     }
 
-    pub fn store_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
-        self.store.store.add_mountpoint(info.mount_id, &info)?;
-
-        if send_log {
-            if let Err(err) = self.journal_writer.log_mount(self, info.clone()) {
-                // The journal is the source of truth; a rejected entry must
-                // not stay in RocksDB and reappear on restore.
-                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
-                    warn!(
-                        "failed to roll back mount {} after journal error: {}",
-                        info.mount_id, undo
-                    );
-                }
-                return Err(err);
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn store_bind_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
-        self.store.store.add_mountpoint(info.mount_id, &info)?;
-
-        if send_log {
-            if let Err(err) = self.journal_writer.log_bind_mount(self, info.clone()) {
-                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
-                    warn!(
-                        "failed to roll back bind mount {} after journal error: {}",
-                        info.mount_id, undo
-                    );
-                }
-                return Err(err);
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn unprotected_store_mount(&mut self, info: MountInfo) -> FsResult<()> {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
         Ok(())
@@ -1494,24 +2261,6 @@ impl FsDir {
 
     pub fn unprotected_store_bind_mount(&mut self, info: MountInfo) -> FsResult<()> {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
-        Ok(())
-    }
-
-    pub fn unmount(&mut self, id: u32) -> FsResult<()> {
-        let info = self.store.get_mount_point(id)?;
-        self.store.store.remove_mountpoint(id)?;
-        if let Err(err) = self.journal_writer.log_unmount(self, id) {
-            // Journal failed: put the row back so memory and RocksDB agree.
-            if let Some(info) = info {
-                if let Err(undo) = self.store.store.add_mountpoint(id, &info) {
-                    warn!(
-                        "failed to restore mount {} after journal error: {}",
-                        id, undo
-                    );
-                }
-            }
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -1985,3 +2734,7 @@ impl FsDir {
         Ok(conflict)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fs_dir_plan_tests.rs"]
+mod fs_dir_plan_tests;

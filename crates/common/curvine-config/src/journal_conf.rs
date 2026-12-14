@@ -22,12 +22,25 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::vec;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalBackend {
+    #[default]
+    RaftRs,
+    OpenRaft,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JournalConf {
     // If you enable raft log synchronization, logs will not be synchronized,
     // which is equivalent to a stand-alone system.
     pub enable: bool,
+
+    // Consensus stack that owns `journal_dir`. Every member of one group must
+    // run the same backend: the wire protocol and the log format differ, so a
+    // mixed group cannot replicate.
+    pub backend: JournalBackend,
 
     pub group_name: String,
     pub hostname: String,
@@ -510,6 +523,7 @@ impl Default for JournalConf {
         let rocksdb = Self::rocksdb_default().set_dir(journal_dir.as_str());
         Self {
             enable: true,
+            backend: JournalBackend::RaftRs,
             group_name: "raft-group".to_string(),
             hostname: ClusterConf::DEFAULT_HOSTNAME.to_string(),
             rpc_port: ClusterConf::DEFAULT_RAFT_PORT,

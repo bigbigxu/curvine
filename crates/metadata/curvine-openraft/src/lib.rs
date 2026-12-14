@@ -14,6 +14,11 @@
 
 use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
+/// The exact openraft this crate is built against. A state machine living in
+/// another crate implements these traits through this re-export, so both sides
+/// can never resolve two different openraft versions.
+pub use openraft_core;
+
 pub mod codec;
 pub mod log;
 pub mod rpc;

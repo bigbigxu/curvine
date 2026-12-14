@@ -15,6 +15,7 @@
 #![allow(unused)]
 
 use crate::master::fs::MasterFilesystem;
+use crate::master::journal::JournalStore;
 use crate::master::meta::inode::ttl::TtlBucket;
 use crate::master::Master;
 use curvine_core_error::CommonResult;
@@ -614,7 +615,7 @@ impl MasterMetrics {
     pub fn text_output(
         &self,
         fs: MasterFilesystem,
-        journal_store: Option<&RocksLogStorage>,
+        journal_store: Option<&JournalStore>,
     ) -> CommonResult<String> {
         let filesystem_info = fs.filesystem_info()?;
         self.refresh_client_verdicts();
@@ -644,7 +645,7 @@ impl MasterMetrics {
 
         // Read after releasing fs_dir: the journal DB has its own lock.
         if let Some(journal_store) = journal_store {
-            let journal_metrics = journal_store.get_rocksdb_metrics()?;
+            let journal_metrics = journal_store.rocksdb_metrics()?;
             Self::refresh_rocksdb_metrics(&self.rocksdb_metrics, "journal_", journal_metrics);
         }
 
@@ -1048,9 +1049,9 @@ mod tests {
             journal_dir: Utils::test_sub_dir(format!("journal-metrics-{}", Utils::rand_str(6))),
             ..Default::default()
         };
-        let journal_store = RocksLogStorage::from_conf(&conf, true);
+        let journal_store = JournalStore::RaftRs(RocksLogStorage::from_conf(&conf, true));
 
-        let values = journal_store.get_rocksdb_metrics().unwrap();
+        let values = journal_store.rocksdb_metrics().unwrap();
         MasterMetrics::refresh_rocksdb_metrics(&metric, "journal_", values);
 
         let output = Metrics::text_output().unwrap();

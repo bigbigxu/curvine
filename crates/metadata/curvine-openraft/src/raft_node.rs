@@ -24,6 +24,7 @@ use openraft_core::errors::{InitializeError, RaftError};
 use openraft_core::network::NetSnapshot;
 use openraft_core::raft::linearizable_read::Linearizer;
 use openraft_core::storage::RaftStateMachine;
+use openraft_core::type_config::alias::WatchReceiverOf;
 use openraft_core::{LinearizerOption, OptionalSend, RaftMetrics, RaftNetworkFactory, ReadPolicy};
 
 use crate::conf::JournalConfExt;
@@ -223,6 +224,12 @@ where
 
     pub fn metrics(&self) -> RaftMetrics<Config> {
         self.raft.metrics().borrow_watched().clone()
+    }
+
+    /// The metrics watch, so a caller can react to every published snapshot
+    /// instead of polling.
+    pub fn metrics_watch(&self) -> WatchReceiverOf<Config, RaftMetrics<Config>> {
+        self.raft.metrics()
     }
 
     /// Run `func` against the state machine on the raft core task.

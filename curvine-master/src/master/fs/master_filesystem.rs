@@ -20,18 +20,18 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::ChooseContext;
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalEntry, JournalSystem, Mutator};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
 use crate::master::meta::{
-    trash, CacheInvalidationResult, FsDir, InodeId, LockValidity, RestoredTrashEntry, TrashListing,
-    TrashScanPage,
+    trash, BlockMeta, CacheInvalidationResult, FsDir, InodeId, LockValidity, RestoredTrashEntry,
+    TrashListing, TrashScanPage,
 };
 use crate::master::mount::MountTable;
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
-use crate::master::fs::worker_manager::WorkerManager;
+use crate::master::fs::worker_manager::{SettleEntry, WorkerManager};
 use crate::master::fs::{DeleteResult, PurgeStop};
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -50,7 +50,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 /// How a delete treats the recycle bin.
@@ -70,6 +70,51 @@ pub enum DeleteMode {
     /// object, so the entry is never trashed or staged: a staging rename would
     /// be replayed as a UFS rename.
     Mounted,
+}
+
+/// What an open planned: creation is a separate mutation, so it is reported
+/// instead of being attempted inside the open.
+enum OpenPlan {
+    Missing,
+    Truncated(DeleteResult),
+    Reopened(FileStatus, Vec<LocatedBlock>),
+}
+
+/// A planned block allocation and the worker reservations it depends on. The
+/// reservations are settled only once the entry is installed.
+struct BlockPlan {
+    block: ExtendedBlock,
+    choose_workers: Vec<WorkerAddress>,
+    has_spdk: bool,
+    block_size: i64,
+    settle_blocks: Vec<SettleEntry>,
+}
+
+enum AddBlockPlan {
+    /// The next block already exists, so nothing is journaled.
+    Existing(LocatedBlock),
+    New(BlockPlan),
+}
+
+/// What a completion planned beyond the entry itself.
+struct CompletePlan {
+    settle_blocks: Vec<SettleEntry>,
+    committed: Vec<i64>,
+    released: Option<BlockMeta>,
+    cache_completion: Option<CacheCompletion>,
+    /// Block locations the caller asked for, read from the planned post-state.
+    locs: Option<Vec<LocatedBlock>>,
+}
+
+/// What planning decided about a delete beyond the entries themselves: install
+/// only reports what it reclaimed.
+#[derive(Default)]
+struct DeletePlan {
+    /// `/.Trash/.purging` path the caller has to purge once the entries are
+    /// installed.
+    staged: Option<String>,
+    trashed: bool,
+    purge_pending: bool,
 }
 
 pub struct CvMetadataSnapshotEntry {
@@ -156,6 +201,10 @@ pub struct MasterFilesystem {
     /// background purger, which scans under the read lock, never adopts an entry
     /// whose caller is still reclaiming it.
     purging_inflight: Arc<Mutex<HashSet<String>>>,
+    /// The single write path. Every journaled mutation plans, commits and
+    /// installs through it, so the commit backend is chosen once per master
+    /// instead of per call site.
+    mutator: Arc<OnceLock<Arc<Mutator>>>,
 }
 
 /// Unregisters an in-flight `.purging` entry, also on early return or panic.
@@ -360,6 +409,7 @@ impl MasterFilesystem {
             .journal
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
+        let mutator = Arc::new(OnceLock::new());
         let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
         Self {
             fs_dir,
@@ -385,6 +435,7 @@ impl MasterFilesystem {
             pre_alloc: Default::default(),
             new_cache_files: Default::default(),
             purging_inflight: Default::default(),
+            mutator,
         }
     }
 
@@ -423,6 +474,22 @@ impl MasterFilesystem {
             // Shared like `session_map`: every handle must agree on which
             // `.purging` entries a synchronous delete still owns.
             purging_inflight: js.fs().purging_inflight.clone(),
+            mutator: js.fs().mutator.clone(),
+        }
+    }
+
+    /// Install the write path this master commits through. Called once, after
+    /// the commit backend exists, because the backend needs the filesystem the
+    /// handlers already hold.
+    pub fn set_mutator(&self, mutator: Arc<Mutator>) {
+        self.mount_table.set_mutator(&mutator);
+        let _ = self.mutator.set(mutator);
+    }
+
+    pub(crate) fn mutator(&self) -> FsResult<Arc<Mutator>> {
+        match self.mutator.get() {
+            Some(mutator) => Ok(mutator.clone()),
+            None => err_box!("master filesystem has no mutator installed"),
         }
     }
 
@@ -494,44 +561,69 @@ impl MasterFilesystem {
     }
 
     pub fn mkdir_with_opts<T: AsRef<str>>(&self, path: T, opts: MkdirOpts) -> FsResult<FileStatus> {
-        self.check_mount_write(path.as_ref())?;
-        let mut fs_dir = self.fs_dir.write();
-        // Re-check under the namespace lock: an update can install a read-only view between the early gate and here.
-        self.check_mount_write(path.as_ref())?;
+        let path = path.as_ref();
+        self.check_mount_write(path)?;
         self.master_monitor.check_serving()?;
-        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::check_not_reserved_path(inp.path())?;
 
-        // Creation of root directory is not allowed
-        if inp.is_root() {
-            return err_box!("Not allowed to create existing root path: {}", inp.path());
-        }
+        let mutator = self.mutator()?;
+        let (existing, _) = mutator.execute_all(|dir| {
+            // Re-check under the namespace lock the mutation holds: an update
+            // can install a read-only view between the early gate and here.
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            Self::check_not_reserved_path(inp.path())?;
 
-        if inp.is_full() {
-            if opts.create_parent {
-                if let Some(last_inode) = inp.get_last_inode() {
-                    if last_inode.is_dir() {
-                        let status = last_inode.to_file_status(inp.path())?;
-                        return Ok(status);
+            // Creation of root directory is not allowed
+            if inp.is_root() {
+                return err_box!("Not allowed to create existing root path: {}", inp.path());
+            }
+
+            if inp.is_full() {
+                if opts.create_parent {
+                    if let Some(last_inode) = inp.get_last_inode() {
+                        if last_inode.is_dir() {
+                            let status = last_inode.to_file_status(inp.path())?;
+                            return Ok((Vec::new(), Some(status)));
+                        }
                     }
                 }
+                return err_ext!(FsError::file_exists(inp.path()));
             }
-            return err_ext!(FsError::file_exists(inp.path()));
-        }
 
-        // Check whether the directory can be created recursively.
-        if !opts.create_parent {
-            Self::check_parent(&inp)?;
-        }
+            // Check whether the directory can be created recursively.
+            if !opts.create_parent {
+                Self::check_parent(&inp)?;
+            }
 
-        let inp = fs_dir.mkdir(inp, opts)?;
+            let entries = if opts.create_parent {
+                dir.plan_missing_dirs(&inp, &opts)?
+                    .into_iter()
+                    .map(JournalEntry::Mkdir)
+                    .collect()
+            } else {
+                vec![JournalEntry::Mkdir(
+                    dir.plan_mkdir(inp.canonical_path(), opts)?,
+                )]
+            };
+            Ok((entries, None))
+        })?;
+
+        match existing {
+            Some(status) => Ok(status),
+            None => self.status_of(path),
+        }
+    }
+
+    /// Status of a path as the tree holds it now, after its entries installed.
+    fn status_of(&self, path: &str) -> FsResult<FileStatus> {
+        let fs_dir = self.fs_dir.read();
+        let inp = self.resolve_path(&fs_dir, path)?;
         let last = try_option!(
             inp.get_last_inode(),
-            "Path {} has no inode after mkdir",
+            "Path {} has no inode after install",
             inp.path()
         );
-        let status = last.to_file_status(inp.path())?;
-        Ok(status)
+        Ok(last.to_file_status(inp.path())?)
     }
 
     pub fn mkdir<T: AsRef<str>>(&self, path: T, create_parent: bool) -> FsResult<FileStatus> {
@@ -553,54 +645,71 @@ impl MasterFilesystem {
         mode: DeleteMode,
     ) -> FsResult<DeleteResult> {
         self.check_mount_write(path.as_ref())?;
-        let (mut delete_res, staged) = {
-            let mut fs_dir = self.fs_dir.write();
-            self.delete_locked(&mut fs_dir, path.as_ref(), recursive, mode)?
-        };
-        self.release_deleted_blocks(&mut delete_res);
-        if let Some(staged) = staged {
-            self.finish_staged_delete(&staged, &mut delete_res);
-        }
-
-        Ok(delete_res)
+        self.run_delete(path.as_ref(), recursive, mode)
     }
 
-    /// Leader-fenced variant of `delete_with_mode`. Serving readiness is
-    /// re-checked while holding the same write lock that guards the metadata
-    /// mutation, so a demotion or a replay-pending term cannot interleave
-    /// between the check and the delete. Returns `None` when this node is no
-    /// longer serving writes.
+    /// Leader-fenced variant of `delete_with_mode`. Returns `None` when this
+    /// node is no longer serving writes.
     pub fn delete_with_mode_if_active<T: AsRef<str>>(
         &self,
         path: T,
         recursive: bool,
         mode: DeleteMode,
     ) -> FsResult<Option<DeleteResult>> {
-        let (mut delete_res, staged) = {
-            let mut fs_dir = self.fs_dir.write();
-            if !self.master_monitor.is_serving() {
-                return Ok(None);
+        if !self.master_monitor.is_serving() {
+            return Ok(None);
+        }
+        self.run_delete(path.as_ref(), recursive, mode).map(Some)
+    }
+
+    /// Plans, commits and installs one delete, then reclaims what the install
+    /// released.
+    fn run_delete(&self, path: &str, recursive: bool, mode: DeleteMode) -> FsResult<DeleteResult> {
+        let mutator = self.mutator()?;
+        // The staged path is known at plan time, so it is registered before the
+        // entry commits: the background purger must not adopt an entry a
+        // synchronous delete is about to reclaim.
+        let planned_staged = Arc::new(Mutex::new(None::<String>));
+        let outcome = mutator.execute_all(|dir| {
+            let (entries, plan) = self.plan_delete(dir, path, recursive, mode)?;
+            if let Some(staged) = &plan.staged {
+                self.purging_inflight.lock().insert(staged.clone());
+                *planned_staged.lock() = Some(staged.clone());
             }
-            self.delete_locked(&mut fs_dir, path.as_ref(), recursive, mode)?
+            Ok((entries, plan))
+        });
+
+        let (plan, installed) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(staged) = planned_staged.lock().take() {
+                    self.purging_inflight.lock().remove(&staged);
+                }
+                return Err(e);
+            }
         };
+
+        let mut delete_res = installed.deleted;
+        delete_res.trashed |= plan.trashed;
+        delete_res.purge_pending |= plan.purge_pending;
         self.release_deleted_blocks(&mut delete_res);
-        if let Some(staged) = staged {
+        if let Some(staged) = plan.staged {
             self.finish_staged_delete(&staged, &mut delete_res);
         }
 
-        Ok(Some(delete_res))
+        Ok(delete_res)
     }
 
-    /// Returns the delete result and, when the subtree was staged for a bounded
-    /// purge, the `/.Trash/.purging` path the caller must purge after releasing
-    /// the namespace lock.
-    fn delete_locked(
+    /// Plans one delete. Returns the entries and, when the subtree is staged
+    /// for a bounded purge, the `/.Trash/.purging` path the caller must purge
+    /// once the entries are installed.
+    fn plan_delete(
         &self,
-        fs_dir: &mut FsDir,
+        fs_dir: &FsDir,
         path: &str,
         recursive: bool,
         mode: DeleteMode,
-    ) -> FsResult<(DeleteResult, Option<String>)> {
+    ) -> FsResult<(Vec<JournalEntry>, DeletePlan)> {
         self.check_mount_write(path)?;
         self.reject_bind_root_mutation(path)?;
         let inp = self.resolve_path(fs_dir, path)?;
@@ -636,22 +745,49 @@ impl MasterFilesystem {
         };
 
         if !soft_delete && recursive && self.should_stage_delete(&inp, mode) {
-            let staged = fs_dir.stage_for_purge(&inp)?;
-            // Registered before the write lock is released; see
-            // `purging_inflight`.
-            self.purging_inflight.lock().insert(staged.clone());
-            return Ok((DeleteResult::new(), Some(staged)));
+            let (entries, staged) = fs_dir.plan_stage_for_purge(&inp)?;
+            return Ok((
+                entries,
+                DeletePlan {
+                    staged: Some(staged),
+                    ..Default::default()
+                },
+            ));
         }
 
-        // The callee reports how the delete was actually served: a shared inode
-        // or an unresolved entry falls back to a permanent unlink even when the
+        // The plan reports how the delete is actually served: a shared inode or
+        // an unresolved entry falls back to a permanent unlink even when the
         // trash is enabled, and must not claim to be recoverable or staged.
-        let delete_res = match mode {
-            DeleteMode::AsyncPurge if soft_delete => fs_dir.trash_pending(&inp, recursive)?,
-            _ if soft_delete => fs_dir.trash(&inp, recursive)?,
-            _ => fs_dir.delete(&inp, recursive)?,
-        };
-        Ok((delete_res, None))
+        let op_ms = LocalTime::mills() as i64;
+        match mode {
+            DeleteMode::AsyncPurge if soft_delete => {
+                let (entries, staged) = fs_dir.plan_trash_pending(&inp, recursive)?;
+                Ok((
+                    entries,
+                    DeletePlan {
+                        trashed: staged,
+                        purge_pending: staged,
+                        ..Default::default()
+                    },
+                ))
+            }
+            _ if soft_delete => {
+                let (entries, trashed) = fs_dir.plan_trash(&inp, recursive)?;
+                Ok((
+                    entries,
+                    DeletePlan {
+                        trashed,
+                        ..Default::default()
+                    },
+                ))
+            }
+            _ => Ok((
+                vec![JournalEntry::Delete(
+                    fs_dir.plan_delete(&inp, recursive, op_ms)?,
+                )],
+                DeletePlan::default(),
+            )),
+        }
     }
 
     /// A permanent recursive delete is staged when the target is a directory
@@ -716,6 +852,29 @@ impl MasterFilesystem {
         self.purging_inflight.lock().contains(path)
     }
 
+    /// Stage a delete and register its `.purging` entry without reclaiming it,
+    /// as a synchronous delete whose caller is gone leaves it.
+    #[cfg(test)]
+    fn stage_without_purging(
+        &self,
+        path: &str,
+        recursive: bool,
+        mode: DeleteMode,
+    ) -> FsResult<Option<String>> {
+        let mutator = self.mutator()?;
+        let (staged, _) = mutator.execute_all(|dir| {
+            let (entries, plan) = self.plan_delete(dir, path, recursive, mode)?;
+            match plan.staged {
+                Some(staged) => {
+                    self.purging_inflight.lock().insert(staged.clone());
+                    Ok((entries, Some(staged)))
+                }
+                None => Ok((Vec::new(), None)),
+            }
+        })?;
+        Ok(staged)
+    }
+
     pub(crate) fn release_deleted_blocks(&self, delete_res: &mut DeleteResult) {
         let blocks = std::mem::take(&mut delete_res.blocks);
         // The namespace deletion is final. Drop stale creator release rights,
@@ -731,34 +890,29 @@ impl MasterFilesystem {
         });
     }
 
-    /// Applies and journals one bounded trash purge batch.
+    /// Plans, commits and installs one bounded trash purge batch.
     ///
-    /// The batch is applied before it is journaled, like every other `FsDir`
-    /// mutation: `JournalWriter::send` may emit a leader snapshot right after
-    /// enqueueing the record, and that checkpoint must already reflect the
-    /// purge, otherwise recovery from it would skip the batch and resurrect
-    /// inodes whose blocks were already released. `purge_paths` commits the
-    /// whole batch atomically, so a failed apply journals nothing. Returns
-    /// `None` when this node is no longer serving writes.
+    /// Returns `None` when this node is no longer serving writes.
     pub(crate) fn purge_trash_batch(
         &self,
         entry: &str,
         paths: &[String],
     ) -> FsResult<Option<(u64, u64)>> {
-        let mut delete_res = {
-            let mut fs_dir = self.fs_dir.write();
-            if !self.master_monitor.is_serving() {
-                return Ok(None);
-            }
+        if !self.master_monitor.is_serving() {
+            return Ok(None);
+        }
 
+        let mutator = self.mutator()?;
+        let (_, installed) = mutator.execute_all(|dir| {
             let mtime = LocalTime::mills() as i64;
-            let delete_res = fs_dir.purge_paths(paths, mtime)?;
+            let planned = dir.plan_trash_purge(entry, mtime, paths.to_vec());
+            Ok((
+                planned.into_iter().map(JournalEntry::TrashPurge).collect(),
+                (),
+            ))
+        })?;
 
-            let writer = fs_dir.journal_writer.clone();
-            writer.log_trash_purge(&fs_dir, entry, mtime, paths.to_vec())?;
-            delete_res
-        };
-
+        let mut delete_res = installed.deleted;
         self.release_deleted_blocks(&mut delete_res);
         Ok(Some((delete_res.inodes, delete_res.bytes)))
     }
@@ -811,11 +965,20 @@ impl MasterFilesystem {
         &self,
         trash_path: &str,
     ) -> FsResult<Option<Option<String>>> {
-        let mut fs_dir = self.fs_dir.write();
         if !self.master_monitor.is_serving() {
             return Ok(None);
         }
-        fs_dir.claim_trash_entry_for_purge(trash_path).map(Some)
+
+        let mutator = self.mutator()?;
+        let (claimed, _) = mutator.execute_all(|dir| {
+            let claimed = dir.plan_claim_trash_entry_for_purge(trash_path)?;
+            let (entries, path) = match claimed {
+                Some((entries, path)) => (entries, Some(path)),
+                None => (Vec::new(), None),
+            };
+            Ok((entries, path))
+        })?;
+        Ok(Some(claimed))
     }
 
     /// One bounded page of `/.Trash/.pending` entries, i.e. entries staged by
@@ -846,18 +1009,26 @@ impl MasterFilesystem {
         dst: Option<&str>,
         overwrite: bool,
     ) -> FsResult<RestoredTrashEntry> {
-        let mut fs_dir = self.fs_dir.write();
-        let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
-        drop(fs_dir);
+        let mutator = self.mutator()?;
+        let ((dst, replaces), installed) = mutator.execute_all(|dir| {
+            let (entries, dst, replaces) = dir.plan_restore_trash(path.as_ref(), dst, overwrite)?;
+            Ok((entries, (dst, replaces)))
+        })?;
 
+        let status = self.status_of(&dst)?;
         // Overwriting an existing destination deletes it; release its blocks
         // just like a regular rename-with-replace.
-        if let Some(replaced) = &restored.replaced {
+        let replaced = replaces.then_some(installed.deleted);
+        if let Some(replaced) = &replaced {
             let mut worker_manager = self.worker_manager.write();
             worker_manager.remove_blocks(replaced);
         }
 
-        Ok(restored)
+        Ok(RestoredTrashEntry {
+            dst,
+            status,
+            replaced,
+        })
     }
 
     /// Stages every visible recycle-bin entry for the background purger and
@@ -872,17 +1043,21 @@ impl MasterFilesystem {
         const BATCH_SIZE: usize = 1000;
 
         // Snapshot the entries once: entries added after the snapshot stay for
-        // the next empty, and each batch releases the write lock between renames.
+        // the next empty, and each batch commits on its own.
         let entries = self.fs_dir.read().trash_entry_rel_paths()?;
+        let mutator = self.mutator()?;
         let mut staged = 0;
         for batch in entries.chunks(BATCH_SIZE) {
-            let mut fs_dir = self.fs_dir.write();
             if !self.master_monitor.is_serving() {
                 return err_ext!(FsError::not_leader(
                     "empty-trash staging lost serving readiness mid-sweep"
                 ));
             }
-            staged += fs_dir.stage_trash_entries(batch)?;
+            let (count, _) = mutator.execute_all(|dir| {
+                let (entries, count) = dir.plan_stage_trash_entries(batch)?;
+                Ok((entries, count))
+            })?;
+            staged += count;
         }
         Ok(staged)
     }
@@ -901,21 +1076,23 @@ impl MasterFilesystem {
     /// hold; each batch examines at most `PRUNE_BATCH` sources.
     pub fn prune_empty_trash_checkpoints(&self) -> FsResult<u64> {
         const PRUNE_BATCH: usize = 64;
+        let mutator = self.mutator()?;
         let mut total = 0;
         let mut cursor = None;
         loop {
-            let mut fs_dir = self.fs_dir.write();
             if !self.master_monitor.is_serving() {
                 return Ok(total);
             }
-            let (removed, next) =
-                fs_dir.prune_empty_trash_checkpoints(PRUNE_BATCH, cursor.as_deref())?;
+            let ((removed, next), _) = mutator.execute_all(|dir| {
+                let (entries, removed, next) =
+                    dir.plan_prune_empty_trash_checkpoints(PRUNE_BATCH, cursor.as_deref())?;
+                Ok((entries, (removed, next)))
+            })?;
             total += removed;
             match next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(total),
             }
-            drop(fs_dir);
         }
     }
 
@@ -996,19 +1173,25 @@ impl MasterFilesystem {
     }
 
     pub fn free<T: AsRef<str>>(&self, path: T, recursive: bool) -> FsResult<FreeResult> {
-        self.check_mount_write(path.as_ref())?;
-        self.reject_bind_root_mutation(path.as_ref())?;
-        let mut fs_dir = self.fs_dir.write();
-        // Re-check both under the lock, like delete and rename: a bind that
-        // commits in between would make this path a view root.
-        self.check_mount_write(path.as_ref())?;
-        self.reject_bind_root_mutation(path.as_ref())?;
-        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::check_not_reserved_path(inp.path())?;
+        let path = path.as_ref();
+        self.check_mount_write(path)?;
+        self.reject_bind_root_mutation(path)?;
 
-        let mut free_res = fs_dir.free(&inp, recursive)?;
-        drop(fs_dir);
+        let mutator = self.mutator()?;
+        let (_, installed) = mutator.execute_all(|dir| {
+            // Re-check both under the lock the mutation holds, like delete and
+            // rename: a bind that commits in between would make this path a
+            // view root.
+            self.check_mount_write(path)?;
+            self.reject_bind_root_mutation(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            Self::check_not_reserved_path(inp.path())?;
 
+            let entry = dir.plan_free(&inp, recursive, LocalTime::mills() as i64)?;
+            Ok((vec![JournalEntry::Free(entry)], ()))
+        })?;
+
+        let mut free_res = installed.freed;
         let mut worker_manager = self.worker_manager.write();
         worker_manager.remove_blocks(&DeleteResult {
             inodes: 0,
@@ -1027,65 +1210,70 @@ impl MasterFilesystem {
         self.check_mount_write(src)?;
         self.check_mount_write(dst)?;
 
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(src)?;
-        self.check_mount_write(dst)?;
-        self.reject_bind_root_mutation(src)?;
-        self.reject_bind_root_mutation(dst)?;
-        let src_inp = self.resolve_path(&fs_dir, src)?;
-        let dst_inp = self.resolve_path(&fs_dir, dst)?;
+        let mutator = self.mutator()?;
+        let (renamed, installed) = mutator.execute_all(|dir| {
+            self.check_mount_write(src)?;
+            self.check_mount_write(dst)?;
+            self.reject_bind_root_mutation(src)?;
+            self.reject_bind_root_mutation(dst)?;
+            let src_inp = self.resolve_path(dir, src)?;
+            let dst_inp = self.resolve_path(dir, dst)?;
 
-        Self::check_not_reserved_path(src_inp.path())?;
-        Self::check_not_reserved_path(dst_inp.path())?;
+            Self::check_not_reserved_path(src_inp.path())?;
+            Self::check_not_reserved_path(dst_inp.path())?;
 
-        let src_canonical = src_inp.canonical_path();
-        let dst_canonical = dst_inp.canonical_path();
-        let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
-        let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
-        if src_mid != dst_mid {
-            return err_ext!(FsError::cross_device(format!(
-                "cannot rename {} to {} across mounts",
-                src_inp.path(),
-                dst_inp.path()
-            )));
-        }
-
-        if src_inp.is_root() {
-            return err_box!("Cannot rename root path");
-        }
-
-        if src_canonical == dst_canonical {
-            return Ok(false);
-        }
-
-        // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
-        if let Some(rest) = dst_canonical.strip_prefix(src_canonical) {
-            if rest.starts_with(PATH_SEPARATOR) {
-                return err_ext!(FsError::invalid_argument(format!(
-                    "cannot rename {} to {}: destination is under source",
-                    src, dst
+            let src_canonical = src_inp.canonical_path();
+            let dst_canonical = dst_inp.canonical_path();
+            let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
+            let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
+            if src_mid != dst_mid {
+                return err_ext!(FsError::cross_device(format!(
+                    "cannot rename {} to {} across mounts",
+                    src_inp.path(),
+                    dst_inp.path()
                 )));
             }
-        }
 
-        // EXCHANGE also rejects src under dst (/a/b <-> /a would make /a its own descendant).
-        if flags.exchange_mode() {
-            if let Some(rest) = src_canonical.strip_prefix(dst_canonical) {
+            if src_inp.is_root() {
+                return err_box!("Cannot rename root path");
+            }
+
+            if src_canonical == dst_canonical {
+                return Ok((Vec::new(), false));
+            }
+
+            // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
+            if let Some(rest) = dst_canonical.strip_prefix(src_canonical) {
                 if rest.starts_with(PATH_SEPARATOR) {
                     return err_ext!(FsError::invalid_argument(format!(
-                        "cannot exchange {} with {}: source is under destination",
+                        "cannot rename {} to {}: destination is under source",
                         src, dst
                     )));
                 }
             }
-        }
 
-        if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
+            // EXCHANGE also rejects src under dst (/a/b <-> /a would make /a its own descendant).
+            if flags.exchange_mode() {
+                if let Some(rest) = src_canonical.strip_prefix(dst_canonical) {
+                    if rest.starts_with(PATH_SEPARATOR) {
+                        return err_ext!(FsError::invalid_argument(format!(
+                            "cannot exchange {} with {}: source is under destination",
+                            src, dst
+                        )));
+                    }
+                }
+            }
+
+            let entry = dir.plan_rename(&src_inp, &dst_inp, flags, LocalTime::mills() as i64)?;
+            Ok((vec![JournalEntry::Rename(entry)], true))
+        })?;
+
+        if renamed && !installed.deleted.blocks.is_empty() {
             let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&del_res);
+            worker_manager.remove_blocks(&installed.deleted);
         }
 
-        Ok(true)
+        Ok(renamed)
     }
 
     pub fn create<T: AsRef<str>>(&self, path: T, create_parent: bool) -> FsResult<FileStatus> {
@@ -1241,19 +1429,21 @@ impl MasterFilesystem {
         Ok(())
     }
 
-    fn truncate(&self, fs_dir: &mut FsDir, inp: &InodePath, opts: CreateFileOpts) -> FsResult<()> {
+    /// Plan an overwrite and report the blocks the old content still occupies.
+    fn plan_truncate(
+        &self,
+        dir: &FsDir,
+        inp: &InodePath,
+        opts: CreateFileOpts,
+    ) -> FsResult<(Vec<JournalEntry>, DeleteResult)> {
         // `open_file` with O_TRUNC reaches `InodeFile::overwrite` without going
         // through `create_with_opts`, so the stored-width check must run here too.
         InodeFile::check_storable(&opts)?;
         if let Some(inode) = inp.get_last_inode() {
             self.invalidate_cache_completion(inode.as_file_ref()?);
         }
-        let clean_result = fs_dir.overwrite_file(inp, opts)?;
-        if !clean_result.blocks.is_empty() {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&clean_result);
-        }
-        Ok(())
+        let (entry, clean_result) = dir.plan_overwrite_file(inp, opts)?;
+        Ok((vec![JournalEntry::OverWriteFile(entry)], clean_result))
     }
 
     pub fn create_with_opts<T: AsRef<str>>(
@@ -1293,34 +1483,39 @@ impl MasterFilesystem {
         // (`max_block_size` defaults to 100 GiB, an inode holds a `u32`).
         InodeFile::check_storable(&opts)?;
 
-        let mut fs_dir = self.fs_dir.write();
-        // One snapshot: re-check the view gate under the namespace lock.
-        self.check_mount_write(path)?;
         self.master_monitor.check_serving()?;
-        let inp = self.resolve_path(&fs_dir, path)?;
-        Self::check_not_reserved_path(inp.path())?;
+        let mutator = self.mutator()?;
+        let ((newly_created, clean_result), _) = mutator.execute_all(|dir| {
+            // One snapshot: re-check the view gate under the lock the mutation holds.
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            Self::check_not_reserved_path(inp.path())?;
 
-        let last_inode = inp.get_last_inode();
-        if let Some(inode) = &last_inode {
-            if inode.is_dir() {
-                return err_box!("{}  already exists as a dir", inp.path());
+            let last_inode = inp.get_last_inode();
+            if let Some(inode) = &last_inode {
+                if inode.is_dir() {
+                    return err_box!("{}  already exists as a dir", inp.path());
+                }
+
+                if flags.exclusive() {
+                    return err_ext!(FsError::file_exists(inp.path()));
+                }
             }
 
-            if flags.exclusive() {
-                return err_ext!(FsError::file_exists(inp.path()));
+            if !opts.create_parent {
+                Self::check_parent(&inp)?;
             }
-        }
 
-        if !opts.create_parent {
-            Self::check_parent(&inp)?;
-        }
+            let newly_created = self.conf.read_cache_reservation_enabled
+                && last_inode.is_none()
+                && !opts.sync_ufs_meta
+                && opts.storage_policy.ttl_action == TtlAction::Delete;
 
-        let newly_created = self.conf.read_cache_reservation_enabled
-            && last_inode.is_none()
-            && !opts.sync_ufs_meta
-            && opts.storage_policy.ttl_action == TtlAction::Delete;
-        let inp = if let Some(inode) = last_inode.as_ref() {
-            if flags.overwrite() {
+            if let Some(inode) = last_inode.as_ref() {
+                if !flags.overwrite() {
+                    return err_ext!(FsError::file_exists(inp.path()));
+                }
+
                 if opts.sync_ufs_meta {
                     // A resync plan comes from a directory listing that can be
                     // minutes old. Re-check under the lock: an inode that
@@ -1366,12 +1561,11 @@ impl MasterFilesystem {
                         }
                     }
                 }
-                self.truncate(&mut fs_dir, &inp, opts)?;
-            } else {
-                return err_ext!(FsError::file_exists(inp.path()));
+
+                let (entries, clean_result) = self.plan_truncate(dir, &inp, opts)?;
+                return Ok((entries, (newly_created, clean_result)));
             }
-            inp
-        } else {
+
             // A rewrite planned to replace an existing inode. If it vanished
             // (deleted or renamed since the listing), creating a fresh inode
             // would drop the expected-snapshot check and could shadow whatever
@@ -1382,10 +1576,17 @@ impl MasterFilesystem {
                     inp.path()
                 );
             }
-            fs_dir.create_file(inp, opts)?
-        };
 
-        let status = fs_dir.file_status(&inp)?;
+            let entries = dir.plan_create_file(&inp, opts)?;
+            Ok((entries, (newly_created, DeleteResult::new())))
+        })?;
+
+        if !clean_result.blocks.is_empty() {
+            let mut worker_manager = self.worker_manager.write();
+            worker_manager.remove_blocks(&clean_result);
+        }
+
+        let status = self.status_of(path)?;
         if newly_created {
             let events = self.cache_creation_tracker().insert(status.id);
             if let Ok(metrics) = Master::get_metrics() {
@@ -1415,53 +1616,71 @@ impl MasterFilesystem {
         }
 
         self.check_mount_write(path)?;
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(path)?;
-        let inp = self.resolve_path(&fs_dir, path)?;
-        Self::check_not_reserved_path(inp.path())?;
+        let mutator = self.mutator()?;
+        let (plan, _) = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            Self::check_not_reserved_path(inp.path())?;
 
-        let inode = match inp.get_last_inode() {
-            None => {
+            let inode = match inp.get_last_inode() {
+                // Creation is a mutation of its own, so it must not run inside
+                // this one.
+                None => return Ok((Vec::new(), OpenPlan::Missing)),
+                Some(inode) => {
+                    if inode.is_dir() {
+                        return err_box!("{} is a directory", inp.path());
+                    }
+                    // O_CREAT | O_EXCL must create the file. An existing one is rejected
+                    // under the lock that resolved the path, before any truncate or reopen.
+                    if flags.create() && flags.exclusive() {
+                        return err_ext!(FsError::file_exists(inp.path()));
+                    }
+                    inode
+                }
+            };
+
+            if flags.truncate() {
+                let (entries, clean) = self.plan_truncate(dir, &inp, opts.clone())?;
+                return Ok((entries, OpenPlan::Truncated(clean)));
+            }
+
+            self.invalidate_cache_completion(inode.as_file_ref()?);
+            let (entry, status) = dir.plan_reopen_file(&inp, opts.client_name.clone())?;
+            let file = inode.as_file_ref()?;
+            let blocks = if !file.blocks.is_empty() {
+                // The opener may write any returned block, including one still
+                // pre-allocated by its creator, so that creator may no longer
+                // release it.
+                self.forget_pre_alloc(file.blocks.iter().map(|v| v.id));
+                self.get_block_locs(path, dir, file)?
+            } else {
+                vec![]
+            };
+            Ok((
+                vec![JournalEntry::ReopenFile(entry)],
+                OpenPlan::Reopened(status, blocks),
+            ))
+        })?;
+
+        let (status, blocks) = match plan {
+            OpenPlan::Missing => {
                 return if flags.create() {
-                    drop(fs_dir);
                     let status = self.create_with_opts(path, opts, flags)?;
                     Ok(FileBlocks::new(status, vec![]))
                 } else {
-                    err_ext!(FsError::file_not_found(inp.path()))
-                }
+                    err_ext!(FsError::file_not_found(path))
+                };
             }
-
-            Some(inode) => {
-                if inode.is_dir() {
-                    return err_box!("{} is a directory", inp.path());
+            OpenPlan::Truncated(clean) => {
+                if !clean.blocks.is_empty() {
+                    let mut worker_manager = self.worker_manager.write();
+                    worker_manager.remove_blocks(&clean);
                 }
-                // O_CREAT | O_EXCL must create the file. An existing one is rejected
-                // under the lock that resolved the path, before any truncate or reopen.
-                if flags.create() && flags.exclusive() {
-                    return err_ext!(FsError::file_exists(inp.path()));
-                }
-                inode
+                (self.status_of(path)?, vec![])
             }
+            OpenPlan::Reopened(status, blocks) => (status, blocks),
         };
 
-        if flags.truncate() {
-            self.truncate(&mut fs_dir, &inp, opts)?;
-            let status = fs_dir.file_status(&inp)?;
-            return Ok(FileBlocks::new(status, vec![]));
-        }
-
-        self.invalidate_cache_completion(inode.as_file_ref()?);
-        let status = fs_dir.reopen_file(&inp, opts.client_name)?;
-        let file = inode.as_file_ref()?;
-        let blocks = if !file.blocks.is_empty() {
-            // The opener may write any returned block, including one still
-            // pre-allocated by its creator, so that creator may no longer
-            // release it.
-            self.forget_pre_alloc(file.blocks.iter().map(|v| v.id));
-            self.get_block_locs(path, &fs_dir, file)?
-        } else {
-            vec![]
-        };
         Ok(FileBlocks::new(status, blocks))
     }
 
@@ -1861,23 +2080,52 @@ impl MasterFilesystem {
         client_addr: ClientAddress,
     ) -> Option<LocatedBlock> {
         let res = (|| -> FsResult<Option<LocatedBlock>> {
-            let mut fs_dir = self.fs_dir.write();
-            let inode = self.resolve_file_inode_at(&fs_dir, path, Some(inode_id))?;
-            let file = inode.as_file_ref()?;
-            if !file.blocks.is_empty() || file.len != 0 {
+            let mutator = self.mutator()?;
+            let reserved = Arc::new(Mutex::new(None::<(Vec<WorkerAddress>, i64)>));
+            let outcome = mutator.execute_all(|dir| {
+                let inode = self.resolve_file_inode_at(dir, path, Some(inode_id))?;
+                let file = inode.as_file_ref()?;
+                if !file.blocks.is_empty() || file.len != 0 {
+                    return Ok((Vec::new(), None));
+                }
+                let (entries, plan) = self.plan_allocate_block(
+                    dir,
+                    path,
+                    inode,
+                    client_addr,
+                    vec![],
+                    vec![],
+                    0,
+                    reserved.clone(),
+                )?;
+                Ok((entries, Some(plan)))
+            });
+
+            let (plan, _) = match outcome {
+                Ok(v) => v,
+                Err(e) => {
+                    self.unschedule_reservation(&reserved);
+                    return Err(e);
+                }
+            };
+            let Some(plan) = plan else {
                 return Ok(None);
-            }
-            let block =
-                self.allocate_block(&mut fs_dir, path, inode, client_addr, vec![], vec![], 0)?;
-            let stamps = self.worker_manager.read().schedule_stamps(&block.locs);
+            };
+
+            let stamps = self
+                .worker_manager
+                .read()
+                .schedule_stamps(&plan.choose_workers);
+            let block_id = plan.block.id;
+            let located = self.settle_block_plan(plan);
             self.register_pre_alloc(
-                block.block.id,
+                block_id,
                 PreAllocBlock {
                     stamps,
                     alloc_ms: LocalTime::mills(),
                 },
             );
-            Ok(Some(block))
+            Ok(Some(located))
         })();
         match res {
             Ok(v) => v,
@@ -1935,93 +2183,143 @@ impl MasterFilesystem {
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
-        let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
-        let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
-        // Journal the inode's live path: a view alias may be unmounted, and
-        // the fs_mode export selects its UFS target from the journaled path.
-        let canonical_path = fs_dir.get_inode_path(inode.id())?;
-        let file = inode.as_file_ref()?;
-        self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
+        let mutator = self.mutator()?;
+        // Worker reservations taken while planning must be released when the
+        // entry does not install.
+        let reserved = Arc::new(Mutex::new(None::<(Vec<WorkerAddress>, i64)>));
 
-        // File allows concurrent writes, 'previous' is the previous block,
-        // need to check if the next block has already been allocated。
-        // If it has been allocated, return that block
-        if let Some(next) = file.search_next_block(last_block.map(|v| v.id)) {
-            self.invalidate_cache_completion(file);
-            // A pending block keeps its assigned workers in `meta.locs`; the
-            // location store only knows committed replicas.
-            let locs = fs_dir.get_locations(next)?;
-            let extend_block = ExtendedBlock {
-                id: next.id,
-                len: next.len(),
-                storage_type: file.storage_policy.storage_type,
-                file_type: file.file_type,
-                alloc_opts: next.alloc_opts.clone(),
-            };
-            // The block now has a second writer: its creator may no longer
-            // release it.
-            self.forget_pre_alloc([next.id]);
+        let outcome = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inode = self.resolve_file_inode_at(dir, path, inode_id)?;
+            // Journal the inode's live path: a view alias may be unmounted, and
+            // the fs_mode export selects its UFS target from the journaled path.
+            let canonical_path = dir.get_inode_path(inode.id())?;
+            let file = inode.as_file_ref()?;
+            self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
 
-            return self.create_locate_block(&canonical_path, extend_block, &locs);
+            // File allows concurrent writes, 'previous' is the previous block,
+            // need to check if the next block has already been allocated。
+            // If it has been allocated, return that block
+            if let Some(next) = file.search_next_block(last_block.map(|v| v.id)) {
+                self.invalidate_cache_completion(file);
+                // A pending block keeps its assigned workers in `meta.locs`; the
+                // location store only knows committed replicas.
+                let locs = dir.get_locations(next)?;
+                let extend_block = ExtendedBlock {
+                    id: next.id,
+                    len: next.len(),
+                    storage_type: file.storage_policy.storage_type,
+                    file_type: file.file_type,
+                    alloc_opts: next.alloc_opts.clone(),
+                };
+                // The block now has a second writer: its creator may no longer
+                // release it.
+                self.forget_pre_alloc([next.id]);
+
+                let located = self.create_locate_block(&canonical_path, extend_block, &locs)?;
+                return Ok((Vec::new(), AddBlockPlan::Existing(located)));
+            }
+
+            let (entries, plan) = self.plan_allocate_block(
+                dir,
+                &canonical_path,
+                inode,
+                client_addr,
+                commit_blocks,
+                exclude_workers,
+                file_len,
+                reserved.clone(),
+            )?;
+            Ok((entries, AddBlockPlan::New(plan)))
+        });
+
+        let (plan, _) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                self.unschedule_reservation(&reserved);
+                return Err(e);
+            }
+        };
+
+        match plan {
+            AddBlockPlan::Existing(located) => Ok(located),
+            AddBlockPlan::New(plan) => Ok(self.settle_block_plan(plan)),
         }
-
-        self.allocate_block(
-            &mut fs_dir,
-            &canonical_path,
-            inode,
-            client_addr,
-            commit_blocks,
-            exclude_workers,
-            file_len,
-        )
     }
 
-    /// Chooses workers and appends a new block; the caller holds `fs_dir`.
+    /// Releases a reservation whose entry never installed.
+    fn unschedule_reservation(&self, reserved: &Arc<Mutex<Option<(Vec<WorkerAddress>, i64)>>>) {
+        if let Some((workers, block_size)) = reserved.lock().take() {
+            self.worker_manager
+                .write()
+                .unschedule_chosen_workers(&workers, block_size);
+        }
+    }
+
+    /// Binds the planned reservation to its block now that the entry installed.
+    fn settle_block_plan(&self, plan: BlockPlan) -> LocatedBlock {
+        {
+            let mut wm = self.worker_manager.write();
+            wm.settle_committed_blocks(&plan.settle_blocks);
+            wm.bind_scheduled_blocks(&plan.choose_workers, plan.block.id, plan.block_size);
+        }
+        LocatedBlock {
+            block: plan.block,
+            locs: plan.choose_workers,
+            has_spdk: plan.has_spdk,
+        }
+    }
+
+    /// Chooses workers and plans the append of a new block.
     #[allow(clippy::too_many_arguments)]
-    fn allocate_block(
+    fn plan_allocate_block(
         &self,
-        fs_dir: &mut FsDir,
+        dir: &FsDir,
         path: &str,
         inode: InodePtr,
         client_addr: ClientAddress,
         commit_blocks: Vec<CommitBlock>,
         exclude_workers: Vec<u32>,
         file_len: i64,
-    ) -> FsResult<LocatedBlock> {
+        reserved: Arc<Mutex<Option<(Vec<WorkerAddress>, i64)>>>,
+    ) -> FsResult<(Vec<JournalEntry>, BlockPlan)> {
         let file = inode.as_file_ref()?;
         if file.is_complete() {
             self.invalidate_cache_completion(file);
         }
         let block_size = file.block_size as i64;
         let choose_workers = self.choose_worker_for_file(file, client_addr, exclude_workers)?;
+        *reserved.lock() = Some((choose_workers.clone(), block_size));
         let has_spdk = {
             let wm = self.worker_manager.read();
             wm.workers_have_spdk(&choose_workers)
         };
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
-        let block =
-            match fs_dir.acquire_new_block(path, inode, commit_blocks, &choose_workers, file_len) {
-                Ok(block) => block,
-                Err(e) => {
-                    self.worker_manager
-                        .write()
-                        .unschedule_chosen_workers(&choose_workers, block_size);
-                    return Err(e);
-                }
-            };
-        {
-            let mut wm = self.worker_manager.write();
-            wm.settle_committed_blocks(&settle_blocks);
-            wm.bind_scheduled_blocks(&choose_workers, block.id, block_size);
-        }
-        let located = LocatedBlock {
-            block,
-            locs: choose_workers,
-            has_spdk,
+        let (entry, block) = match dir.plan_acquire_new_block(
+            path,
+            &inode,
+            commit_blocks,
+            &choose_workers,
+            file_len,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.unschedule_reservation(&reserved);
+                return Err(e);
+            }
         };
 
-        Ok(located)
+        Ok((
+            vec![JournalEntry::AddBlock(entry)],
+            BlockPlan {
+                block,
+                choose_workers,
+                has_spdk,
+                block_size,
+                settle_blocks,
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2097,64 +2395,77 @@ impl MasterFilesystem {
         options: CompleteFileOptions,
     ) -> FsResult<Option<FileBlocks>> {
         let path = path.as_ref();
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(path)?;
-        let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
-        let canonical_path = fs_dir.get_inode_path(inode.id())?;
-        if self.conf.read_cache_reservation_enabled {
-            let mut tracker = self.cache_creation_tracker();
-            // Complete/flush can update block metadata even on a closed inode.
-            // A second completion must not reuse proof of the first version.
-            if tracker.files.get(&inode.id()).is_some_and(|e| e.closed) {
-                tracker.files.remove(&inode.id());
+        let mutator = self.mutator()?;
+        let (plan, _) = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inode = self.resolve_file_inode_at(dir, path, inode_id)?;
+            let canonical_path = dir.get_inode_path(inode.id())?;
+            if self.conf.read_cache_reservation_enabled {
+                let mut tracker = self.cache_creation_tracker();
+                // Complete/flush can update block metadata even on a closed inode.
+                // A second completion must not reuse proof of the first version.
+                if tracker.files.get(&inode.id()).is_some_and(|e| e.closed) {
+                    tracker.files.remove(&inode.id());
+                }
             }
-        }
-        let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
-        let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
-        // Only the creator of a still-registered pre-allocation may release
-        // it. Checked under `fs_dir`, which also serialises the hand-offs in
-        // AddBlock/AssignWorker that remove the registration.
-        let release_block_id = options
-            .release_block_id
-            .filter(|id| self.pre_alloc.lock().contains_key(id));
-        let released = fs_dir.complete_file(
-            &canonical_path,
-            &mut inode,
-            len,
-            commit_blocks,
-            client_name,
-            options.only_flush,
-            options.set_attr_opts,
-            release_block_id,
-        )?;
-        let cache_completion = if self.conf.read_cache_reservation_enabled
-            && !options.only_flush
-            && inode.as_file_ref()?.is_complete()
-        {
-            if let Some(entry) = self.cache_creation_tracker().files.get_mut(&inode.id()) {
-                entry.closed = true;
-            }
-            self.cache_completion(inode.as_file_ref()?)
-        } else {
-            None
-        };
-        let released_entry = released.and_then(|b| {
+            let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
+            let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
+            // Only the creator of a still-registered pre-allocation may release
+            // it. Checked under the lock the mutation holds, which also
+            // serialises the hand-offs in AddBlock/AssignWorker that remove the
+            // registration.
+            let release_block_id = options
+                .release_block_id
+                .filter(|id| self.pre_alloc.lock().contains_key(id));
+            let (entry, released) = dir.plan_complete_file(
+                &canonical_path,
+                &inode,
+                len,
+                commit_blocks,
+                client_name,
+                options.only_flush,
+                options.set_attr_opts,
+                release_block_id,
+            )?;
+
+            // The entry carries the whole post-state inode, so everything the
+            // caller needs after the install can be derived from it here.
+            let file = entry.file.clone();
+            let cache_completion = if self.conf.read_cache_reservation_enabled
+                && !options.only_flush
+                && file.is_complete()
+            {
+                if let Some(entry) = self.cache_creation_tracker().files.get_mut(&inode.id()) {
+                    entry.closed = true;
+                }
+                self.cache_completion(&file)
+            } else {
+                None
+            };
+
+            let locs = if options.only_flush && options.return_file_blocks {
+                Some(self.get_block_locs(path, dir, &file)?)
+            } else {
+                None
+            };
+
+            Ok((
+                vec![JournalEntry::CompleteFile(entry)],
+                CompletePlan {
+                    settle_blocks,
+                    committed,
+                    released,
+                    cache_completion,
+                    locs,
+                },
+            ))
+        })?;
+
+        let released_entry = plan.released.and_then(|b| {
             let entry = self.pre_alloc.lock().remove(&b.id)?;
             Some((b.id, entry))
         });
-        self.forget_pre_alloc(committed);
-
-        let res = if options.only_flush && options.return_file_blocks {
-            (|| {
-                let file = inode.as_file_ref()?;
-                let locs = self.get_block_locs(path, &fs_dir, file)?;
-                let status = inode.to_file_status(path)?;
-                Ok(Some(FileBlocks::new(status, locs)))
-            })()
-        } else {
-            Ok(None)
-        };
-        drop(fs_dir);
+        self.forget_pre_alloc(plan.committed);
 
         // Settle the committed blocks, and return an unwritten pre-allocated
         // block's remaining credit, after the namespace lock is gone (same
@@ -2163,7 +2474,7 @@ impl MasterFilesystem {
         // reclaimed stays reclaimed.
         {
             let mut wm = self.worker_manager.write();
-            wm.settle_committed_blocks(&settle_blocks);
+            wm.settle_committed_blocks(&plan.settle_blocks);
             if let Some((block_id, entry)) = released_entry {
                 let releases: Vec<_> = entry
                     .stamps
@@ -2174,13 +2485,21 @@ impl MasterFilesystem {
             }
         }
 
-        if let Some(completion) = cache_completion {
+        if let Some(completion) = plan.cache_completion {
             // Best-effort proof must not turn a completed write into an RPC error.
             if let Err(error) = self.publish_cache_completion(completion) {
                 warn!("skip read-cache reservation confirmation: {error}");
             }
         }
-        res
+        match plan.locs {
+            // By id: a completion may carry a path the file has since left, and
+            // the status must keep the request path the caller sent.
+            Some(locs) => Ok(Some(FileBlocks::new(
+                self.file_status_by_id(path, inode_id)?,
+                locs,
+            ))),
+            None => Ok(None),
+        }
     }
 
     pub fn get_file_blocks(
@@ -4044,11 +4363,29 @@ impl MasterFilesystem {
     fn recover_removed_locations(&self, worker_id: u32, removed_block_ids: &[i64]) -> Vec<i64> {
         let mut invalidated = CacheInvalidationResult::default();
 
+        let mutator = match self.mutator() {
+            Ok(mutator) => mutator,
+            Err(e) => {
+                warn!(
+                    "failed to invalidate lost cache files for worker {};                      continuing with normal replica recovery: {}",
+                    worker_id, e
+                );
+                return removed_block_ids.to_vec();
+            }
+        };
         for chunk in removed_block_ids.chunks(Self::LOST_WORKER_INVALIDATION_CHUNK) {
-            let result = {
-                let mut fs_dir = self.fs_dir.write();
-                fs_dir.invalidate_lost_cache_files(chunk)
-            };
+            let result = mutator
+                .execute_all(|dir| {
+                    let (entry, result) = dir.plan_cache_invalidations(chunk)?;
+                    Ok((
+                        entry
+                            .into_iter()
+                            .map(JournalEntry::CacheInvalidation)
+                            .collect(),
+                        result,
+                    ))
+                })
+                .map(|(result, _)| result);
             match result {
                 Ok(result) => invalidated.extend(result),
                 Err(e) => warn!(
@@ -4077,22 +4414,29 @@ impl MasterFilesystem {
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
-        self.check_mount_write(path.as_ref())?;
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(path.as_ref())?;
-        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::check_not_reserved_path(inp.path())?;
-        Self::check_not_internal_x_attr(&opts)?;
-        let status = fs_dir.set_attr(inp, opts)?;
+        let path = path.as_ref();
+        self.check_mount_write(path)?;
+        let mutator = self.mutator()?;
+        let (status_id, _) = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            Self::check_not_reserved_path(inp.path())?;
+            Self::check_not_internal_x_attr(&opts)?;
+            let entry = dir.plan_set_attr(&inp, opts)?;
+            let id = inp.get_last_inode().map(|inode| inode.id()).unwrap_or(0);
+            Ok((vec![JournalEntry::SetAttr(entry)], id))
+        })?;
+        let status = self.status_of(path)?;
         let completion = if self.conf.read_cache_reservation_enabled {
             let eligible = self
                 .cache_creation_tracker()
                 .files
-                .get(&status.id)
+                .get(&status_id)
                 .is_some_and(|entry| entry.closed && !entry.published);
             if eligible {
                 let prepare = (|| -> FsResult<Option<CacheCompletion>> {
-                    if let Some(InodeView::File(file)) = fs_dir.store.get_inode(status.id, None)? {
+                    let fs_dir = self.fs_dir.read();
+                    if let Some(InodeView::File(file)) = fs_dir.store.get_inode(status_id, None)? {
                         return Ok(self.cache_completion(&file));
                     }
                     Ok(None)
@@ -4110,7 +4454,6 @@ impl MasterFilesystem {
         } else {
             None
         };
-        drop(fs_dir);
         if let Some(completion) = completion {
             if let Err(error) = self.publish_cache_completion(completion) {
                 warn!("skip read-cache reservation confirmation: {error}");
@@ -4139,39 +4482,47 @@ impl MasterFilesystem {
         group: Option<String>,
     ) -> FsResult<()> {
         self.check_mount_write(link.as_ref())?;
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(link.as_ref())?;
-        let target = target.as_ref().to_string();
-        let link = self.resolve_path(&fs_dir, link.as_ref())?;
-        Self::check_not_reserved_path(link.path())?;
-        fs_dir.symlink(target, link, force, mode, owner, group)
+        let mutator = self.mutator()?;
+        mutator.execute_all(|dir| {
+            self.check_mount_write(link.as_ref())?;
+            let target = target.as_ref().to_string();
+            let link = self.resolve_path(dir, link.as_ref())?;
+            Self::check_not_reserved_path(link.path())?;
+            let entry = dir.plan_symlink(target, &link, force, mode, owner, group)?;
+            Ok((vec![JournalEntry::Symlink(entry)], ()))
+        })?;
+        Ok(())
     }
 
     pub fn link<T: AsRef<str>>(&self, src_path: T, dst_path: T) -> FsResult<()> {
         self.check_mount_write(src_path.as_ref())?;
         self.check_mount_write(dst_path.as_ref())?;
-        let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(src_path.as_ref())?;
-        self.check_mount_write(dst_path.as_ref())?;
-        let src_path = self.resolve_path(&fs_dir, src_path.as_ref())?;
-        let dst_path = self.resolve_path(&fs_dir, dst_path.as_ref())?;
-        Self::check_not_reserved_path(src_path.path())?;
-        Self::check_not_reserved_path(dst_path.path())?;
+        let mutator = self.mutator()?;
+        mutator.execute_all(|dir| {
+            self.check_mount_write(src_path.as_ref())?;
+            self.check_mount_write(dst_path.as_ref())?;
+            let src_path = self.resolve_path(dir, src_path.as_ref())?;
+            let dst_path = self.resolve_path(dir, dst_path.as_ref())?;
+            Self::check_not_reserved_path(src_path.path())?;
+            Self::check_not_reserved_path(dst_path.path())?;
 
-        let src_mid = self
-            .mount_table
-            .covering_mount_id(src_path.canonical_path())?;
-        let dst_mid = self
-            .mount_table
-            .covering_mount_id(dst_path.canonical_path())?;
-        if src_mid != dst_mid {
-            return err_ext!(FsError::cross_device(format!(
-                "cannot link {} to {} across mounts",
-                src_path.path(),
-                dst_path.path()
-            )));
-        }
-        fs_dir.link(src_path, dst_path)
+            let src_mid = self
+                .mount_table
+                .covering_mount_id(src_path.canonical_path())?;
+            let dst_mid = self
+                .mount_table
+                .covering_mount_id(dst_path.canonical_path())?;
+            if src_mid != dst_mid {
+                return err_ext!(FsError::cross_device(format!(
+                    "cannot link {} to {} across mounts",
+                    src_path.path(),
+                    dst_path.path()
+                )));
+            }
+            let entries = dir.plan_link(&src_path, &dst_path)?;
+            Ok((entries, ()))
+        })?;
+        Ok(())
     }
 
     pub fn resize<T: AsRef<str>>(&self, path: T, opts: FileAllocOpts) -> FsResult<FileBlocks> {
@@ -4198,14 +4549,14 @@ impl MasterFilesystem {
             self.worker_manager.read().available_bytes()
         };
 
-        let (del_res, inode_id) = {
-            let mut fs_dir = self.fs_dir.write();
+        let mutator = self.mutator()?;
+        let ((del_res, inode_id), _) = mutator.execute_all(|dir| {
             self.check_mount_write(path)?;
-            let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+            let inode = self.resolve_file_inode_at(dir, path, inode_id)?;
             if inode_id.is_some() {
                 // A by-id request may carry a stale path, so also check where
                 // the inode actually lives.
-                let live_path = fs_dir.get_inode_path(inode.id())?;
+                let live_path = dir.get_inode_path(inode.id())?;
                 Self::check_not_reserved_path(&live_path)?;
             }
             let file = inode.as_file_ref()?;
@@ -4215,10 +4566,13 @@ impl MasterFilesystem {
             // Journal the canonical source path: replay selects the UFS target
             // from it, and a view alias would resolve to the view (or to
             // nothing after it is unmounted).
-            let canonical_path = fs_dir.get_inode_path(inode_id)?;
-            let del_res = fs_dir.resize_inode(&canonical_path, &mut inode, opts)?;
-            (del_res, inode_id)
-        };
+            let canonical_path = dir.get_inode_path(inode_id)?;
+            let (entry, del_res) = dir.plan_resize(&canonical_path, &inode, opts)?;
+            Ok((
+                entry.into_iter().map(JournalEntry::CompleteFile).collect(),
+                (del_res, inode_id),
+            ))
+        })?;
 
         if !del_res.blocks.is_empty() {
             self.worker_manager.write().remove_blocks(&del_res);
@@ -4254,49 +4608,61 @@ impl MasterFilesystem {
         exclude_workers: Vec<u32>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
-        let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
-        let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
-        let journal_path = fs_dir.get_inode_path(inode.id())?;
+        let mutator = self.mutator()?;
+        let reserved = Arc::new(Mutex::new(None::<(Vec<WorkerAddress>, i64)>));
 
-        let file = inode.as_file_ref()?;
-        self.invalidate_cache_completion(file);
-        let block_size = file.block_size as i64;
-        let choose_workers = self.choose_worker_for_file(file, client_addr, exclude_workers)?;
-        let has_spdk = {
-            let wm = self.worker_manager.read();
-            wm.workers_have_spdk(&choose_workers)
-        };
-        let block = match fs_dir.assign_worker_inode(
-            &journal_path,
-            &mut inode,
-            block.id,
-            &choose_workers,
-        ) {
-            Ok((block, assigned)) => {
-                // Another writer is now writing this block: a pending release
-                // from its creator must not drop it.
-                self.forget_pre_alloc([block.id]);
-                if assigned {
-                    self.worker_manager.write().bind_scheduled_blocks(
-                        &choose_workers,
-                        block.id,
-                        block_size,
-                    );
-                } else {
-                    self.worker_manager
-                        .write()
-                        .unschedule_chosen_workers(&choose_workers, block_size);
-                }
-                block
-            }
+        let outcome = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inode = self.resolve_file_inode_at(dir, path, inode_id)?;
+            let journal_path = dir.get_inode_path(inode.id())?;
+
+            let file = inode.as_file_ref()?;
+            self.invalidate_cache_completion(file);
+            let block_size = file.block_size as i64;
+            let choose_workers = self.choose_worker_for_file(file, client_addr, exclude_workers)?;
+            *reserved.lock() = Some((choose_workers.clone(), block_size));
+            let has_spdk = {
+                let wm = self.worker_manager.read();
+                wm.workers_have_spdk(&choose_workers)
+            };
+            let (entry, block) =
+                match dir.plan_assign_worker(&journal_path, &inode, block.id, &choose_workers) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.unschedule_reservation(&reserved);
+                        return Err(e);
+                    }
+                };
+            let journaled = entry.is_some();
+            Ok((
+                entry.into_iter().map(JournalEntry::AddBlock).collect(),
+                (block, choose_workers, has_spdk, block_size, journaled),
+            ))
+        });
+
+        let (block, choose_workers, has_spdk, block_size, journaled) = match outcome {
+            Ok((value, _)) => value,
             Err(e) => {
-                self.worker_manager
-                    .write()
-                    .unschedule_chosen_workers(&choose_workers, block_size);
+                self.unschedule_reservation(&reserved);
                 return Err(e);
             }
         };
+
+        // Another writer is now writing this block: a pending release from its
+        // creator must not drop it.
+        self.forget_pre_alloc([block.id]);
+        if journaled {
+            self.worker_manager.write().bind_scheduled_blocks(
+                &choose_workers,
+                block.id,
+                block_size,
+            );
+        } else {
+            self.worker_manager
+                .write()
+                .unschedule_chosen_workers(&choose_workers, block_size);
+        }
 
         Ok(LocatedBlock {
             block,
@@ -4320,11 +4686,17 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
 
         let validity = self.lock_validity();
-        let fs_dir = self.fs_dir.write();
-        self.check_mount_write(path)?;
-        let inp = self.resolve_path(&fs_dir, path)?;
-
-        fs_dir.set_lock(inp, lock, &validity)
+        let mutator = self.mutator()?;
+        let (conflict, _) = mutator.execute_all(|dir| {
+            self.check_mount_write(path)?;
+            let inp = self.resolve_path(dir, path)?;
+            let (entry, conflict) = dir.plan_set_lock(&inp, lock, &validity)?;
+            Ok((
+                entry.into_iter().map(JournalEntry::SetLocks).collect(),
+                conflict,
+            ))
+        })?;
+        Ok(conflict)
     }
 
     /// Point-in-time view of the client sessions for the status surface (#1885).
@@ -4443,23 +4815,44 @@ impl MasterFilesystem {
         ino: i64,
         now: u64,
     ) -> FsResult<ReapStep> {
-        let mut fs_dir = self.fs_dir.write();
         if !self.master_monitor.is_active() || !self.claim_holds(claim, now) {
             return Ok(ReapStep::Skipped);
         }
 
         let client_id = claim.client_id();
-        let released = match kind {
-            OwnerKind::Lock => fs_dir.release_client_locks(ino, client_id)?,
-            OwnerKind::Writer => Self::release_writer_locked(&mut fs_dir, ino, client_id)?,
-        };
+        let mutator = self.mutator()?;
+        let (released, _) = mutator.execute_all(|dir| {
+            let (entries, released) = match kind {
+                OwnerKind::Lock => {
+                    let entry = dir.plan_release_client_locks(ino, client_id)?;
+                    let released = entry.is_some();
+                    (
+                        entry.into_iter().map(JournalEntry::SetLocks).collect(),
+                        released,
+                    )
+                }
+                OwnerKind::Writer => {
+                    let entry = dir.plan_release_writer(ino, client_id)?;
+                    let released = entry.is_some();
+                    (
+                        entry.into_iter().map(JournalEntry::ReleaseWriter).collect(),
+                        released,
+                    )
+                }
+            };
+            Ok((entries, released))
+        })?;
+
         if released {
             return Ok(ReapStep::Released);
         }
 
         // The hint is worthless: drop it so it is never revisited. The apply path
         // only removes hints it actually acted on.
-        fs_dir.store.remove_client_owner(client_id, kind, ino)?;
+        self.fs_dir
+            .read()
+            .store
+            .remove_client_owner(client_id, kind, ino)?;
         Ok(ReapStep::Stale)
     }
 
@@ -4498,21 +4891,16 @@ impl MasterFilesystem {
     /// Idempotent: returns `false` when the marker was already gone, and logs
     /// nothing in that case, so a retry cannot grow the journal.
     pub fn release_writer(&self, ino: i64, client_id: &str) -> FsResult<bool> {
-        let mut fs_dir = self.fs_dir.write();
-        Self::release_writer_locked(&mut fs_dir, ino, client_id)
-    }
-
-    /// [`MasterFilesystem::release_writer`] for a caller that already holds the
-    /// `fs_dir` write lock.
-    fn release_writer_locked(fs_dir: &mut FsDir, ino: i64, client_id: &str) -> FsResult<bool> {
-        if !fs_dir.release_writer(ino, client_id)? {
-            return Ok(false);
-        }
-        let fs_dir_view: &FsDir = fs_dir;
-        fs_dir_view
-            .journal_writer
-            .log_release_writer(fs_dir_view, ino, client_id)?;
-        Ok(true)
+        let mutator = self.mutator()?;
+        let (released, _) = mutator.execute_all(|dir| {
+            let entry = dir.plan_release_writer(ino, client_id)?;
+            let released = entry.is_some();
+            Ok((
+                entry.into_iter().map(JournalEntry::ReleaseWriter).collect(),
+                released,
+            ))
+        })?;
+        Ok(released)
     }
 }
 
@@ -8944,7 +9332,6 @@ mod tests {
     #[test]
     fn purging_entry_is_staged_by_rename_and_skipped_while_in_flight() {
         use crate::master::fs::PendingTrashPurger;
-        use crate::master::journal::JournalEntry;
 
         Master::init_test_metrics();
         let mut conf = ClusterConf::format();
@@ -8959,28 +9346,15 @@ mod tests {
             .set_role_for_test(curvine_raft::raft::RoleState::Leader);
         fs.create("/victim/a", true).unwrap();
         fs.create("/victim/b", true).unwrap();
-        fs.fs_dir.read().take_entries();
 
-        // Stage without purging, as `delete_with_mode` does under its lock.
-        let (_, staged) = {
-            let mut fs_dir = fs.fs_dir.write();
-            fs.delete_locked(&mut fs_dir, "/victim", true, DeleteMode::SkipTrash)
-                .unwrap()
-        };
-        let staged = staged.expect("a directory at the cutoff is staged");
+        // Stage without purging, as `delete_with_mode` does before reclaiming.
+        let staged = fs
+            .stage_without_purging("/victim", true, DeleteMode::SkipTrash)
+            .unwrap()
+            .expect("a directory at the cutoff is staged");
         assert!(trash::is_purging_entry_path(&staged), "got {}", staged);
         assert!(fs.is_purge_inflight(&staged));
-
-        let entries = fs.fs_dir.read().take_entries();
-        let rename = entries
-            .iter()
-            .find_map(|e| match e {
-                JournalEntry::Rename(r) => Some(r),
-                _ => None,
-            })
-            .expect("staging is journaled as a rename");
-        assert_eq!(rename.src, "/victim");
-        assert_eq!(rename.dst, staged);
+        assert!(!fs.exists("/victim").unwrap());
 
         let purger = PendingTrashPurger::new(fs.clone(), fs.master_monitor.clone());
         assert_eq!(purger.drain_purging().unwrap().unwrap().0, 0);
@@ -9031,12 +9405,10 @@ mod tests {
 
         // A staged delete whose caller is gone: staged, then released without
         // purging, as after lost leadership.
-        let (_, staged) = {
-            let mut fs_dir = fs.fs_dir.write();
-            fs.delete_locked(&mut fs_dir, "/victim", true, DeleteMode::SkipTrash)
-                .unwrap()
-        };
-        let staged = staged.expect("staged");
+        let staged = fs
+            .stage_without_purging("/victim", true, DeleteMode::SkipTrash)
+            .unwrap()
+            .expect("staged");
         fs.purging_inflight.lock().remove(&staged);
 
         let guard = fs.lock_pending_drain();
@@ -9072,13 +9444,10 @@ mod tests {
         staging.create("/victim/a", true).unwrap();
         staging.create("/victim/b", true).unwrap();
 
-        let (_, staged) = {
-            let mut fs_dir = staging.fs_dir.write();
-            staging
-                .delete_locked(&mut fs_dir, "/victim", true, DeleteMode::SkipTrash)
-                .unwrap()
-        };
-        let staged = staged.expect("a directory at the cutoff is staged");
+        let staged = staging
+            .stage_without_purging("/victim", true, DeleteMode::SkipTrash)
+            .unwrap()
+            .expect("a directory at the cutoff is staged");
 
         assert!(observer.is_purge_inflight(&staged));
         assert!(js.fs().is_purge_inflight(&staged));

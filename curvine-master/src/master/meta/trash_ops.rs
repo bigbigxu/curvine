@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::master::fs::DeleteResult;
+use crate::master::journal::JournalEntry;
 use crate::master::meta::inode::InodeView::{Dir, File};
 use crate::master::meta::inode::*;
 use crate::master::meta::{trash, FsDir, RestoredTrashEntry, TrashListing, TrashScanPage};
@@ -21,6 +22,7 @@ use curvine_error::{FsError, FsResult};
 use curvine_model::{ListOptions, MkdirOpts, RenameFlags, TrashEntry};
 use curvine_runtime::common::LocalTime;
 use log::{debug, warn};
+use std::collections::HashSet;
 
 // One scannable container of recycle-bin entries, in listing order: a
 // checkpoint directory, or a pre-checkpoint entry that still sits directly
@@ -1101,5 +1103,322 @@ impl FsDir {
             }
         }
         Ok((removed, after))
+    }
+
+    /// Plan the directories `path` still misses, outermost first.
+    ///
+    /// Mirrors `ensure_trash_dir`: an existing non-directory is refused, and a
+    /// missing directory is created level by level so install can apply the
+    /// entries in order.
+    fn plan_ensure_dir(&self, path: &str) -> FsResult<Vec<JournalEntry>> {
+        let inp = InodePath::resolve(self.root_ptr(), path, &self.store)?;
+        match inp.get_last_inode() {
+            Some(inode) if inode.is_dir() => Ok(Vec::new()),
+            Some(_) => err_ext!(FsError::invalid_argument(format!(
+                "{} exists and is not a directory",
+                path
+            ))),
+            None => Ok(self
+                .plan_missing_dirs(&inp, &MkdirOpts::with_create(false))?
+                .into_iter()
+                .map(JournalEntry::Mkdir)
+                .collect()),
+        }
+    }
+
+    /// Shared guard of `trash` and `trash_pending`: the entry must exist, must
+    /// not be the root and must be deletable with the requested recursion.
+    fn plan_trash_source(inp: &InodePath, recursive: bool) -> FsResult<InodePtr> {
+        if inp.is_root() {
+            return err_box!("The root is not allowed to be deleted");
+        }
+
+        if inp.is_empty() || inp.get_last_inode().is_none() {
+            return err_ext!(FsError::file_not_found(inp.path()));
+        }
+
+        if !inp.is_empty_dir() && !recursive {
+            return err_ext!(FsError::dir_not_empty(inp.path()));
+        }
+
+        Ok(inp.get_last_inode().unwrap())
+    }
+
+    /// True when the entry cannot be moved and must keep hard-unlink
+    /// semantics: a shared inode must not be moved, and an unresolved entry
+    /// cannot be renamed at all.
+    fn needs_hard_unlink(inode: &InodePtr) -> bool {
+        inode.is_file_entry() || matches!(inode.as_ref(), File(f) if f.nlink() > 1)
+    }
+
+    /// Plan a soft delete: the entry moves into `/.Trash/<checkpoint>/<name>`.
+    ///
+    /// Returns the entries and whether the entry is moved into the bin; a
+    /// shared or unresolved inode falls back to a permanent delete and reports
+    /// `false`.
+    pub fn plan_trash(
+        &self,
+        inp: &InodePath,
+        recursive: bool,
+    ) -> FsResult<(Vec<JournalEntry>, bool)> {
+        let op_ms = LocalTime::mills() as i64;
+        let inode = Self::plan_trash_source(inp, recursive)?;
+        if Self::needs_hard_unlink(&inode) {
+            let entry = self.plan_delete(inp, recursive, op_ms)?;
+            return Ok((vec![JournalEntry::Delete(entry)], false));
+        }
+
+        let checkpoint = trash::checkpoint_name(op_ms, self.trash_checkpoint_ms);
+        let mut entries = self.plan_ensure_dir(&trash::checkpoint_path(&checkpoint))?;
+
+        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
+        let dst_path = trash::checkpoint_entry_path(&checkpoint, &entry_name);
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+        entries.push(JournalEntry::Rename(self.plan_rename(
+            inp,
+            &dst_inp,
+            RenameFlags::NO_REPLACE | RenameFlags::TRASH,
+            op_ms,
+        )?));
+
+        Ok((entries, true))
+    }
+
+    /// Plan an `async_delete` staging move into `/.Trash/.pending`.
+    ///
+    /// Returns the entries and whether the entry is staged for the purger.
+    pub fn plan_trash_pending(
+        &self,
+        inp: &InodePath,
+        recursive: bool,
+    ) -> FsResult<(Vec<JournalEntry>, bool)> {
+        let op_ms = LocalTime::mills() as i64;
+        let inode = Self::plan_trash_source(inp, recursive)?;
+        if Self::needs_hard_unlink(&inode) {
+            let entry = self.plan_delete(inp, recursive, op_ms)?;
+            return Ok((vec![JournalEntry::Delete(entry)], false));
+        }
+
+        let mut entries = self.plan_ensure_dir(trash::TRASH_PENDING_ROOT)?;
+
+        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
+        let dst_path = trash::pending_entry_path(&entry_name);
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+        entries.push(JournalEntry::Rename(self.plan_rename(
+            inp,
+            &dst_inp,
+            RenameFlags::NO_REPLACE | RenameFlags::TRASH,
+            op_ms,
+        )?));
+
+        Ok((entries, true))
+    }
+
+    /// Plan the move of a subtree being permanently deleted to
+    /// `/.Trash/.purging/<name>`, and report the staged path the caller has to
+    /// purge after the entries are installed.
+    pub fn plan_stage_for_purge(&self, inp: &InodePath) -> FsResult<(Vec<JournalEntry>, String)> {
+        let op_ms = LocalTime::mills() as i64;
+        let inode = match inp.get_last_inode() {
+            Some(v) if !inp.is_root() => v,
+            _ => return err_ext!(FsError::file_not_found(inp.path())),
+        };
+
+        let mut entries = self.plan_ensure_dir(trash::TRASH_PURGING_ROOT)?;
+
+        let entry_name = self.unique_trash_entry_name(op_ms, inode.id())?;
+        let dst_path = trash::purging_entry_path(&entry_name);
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+        entries.push(JournalEntry::Rename(self.plan_rename(
+            inp,
+            &dst_inp,
+            RenameFlags::NO_REPLACE | RenameFlags::PURGE,
+            op_ms,
+        )?));
+
+        Ok((entries, dst_path))
+    }
+
+    /// Plan the claim of a retention-expired entry by moving it into
+    /// `/.Trash/.pending`. `None` means the entry is already gone.
+    pub fn plan_claim_trash_entry_for_purge(
+        &self,
+        trash_path: &str,
+    ) -> FsResult<Option<(Vec<JournalEntry>, String)>> {
+        if !trash::is_trash_entry_path(trash_path) {
+            return err_ext!(FsError::invalid_argument(format!(
+                "{} is not a trash entry",
+                trash_path
+            )));
+        }
+
+        let src_inp = InodePath::resolve(self.root_ptr(), trash_path, &self.store)?;
+        if src_inp.get_last_inode().is_none() {
+            return Ok(None);
+        }
+
+        let mut entries = self.plan_ensure_dir(trash::TRASH_PENDING_ROOT)?;
+
+        let dst_path = trash::pending_entry_path(src_inp.name());
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+        entries.push(JournalEntry::Rename(self.plan_rename(
+            &src_inp,
+            &dst_inp,
+            RenameFlags::NO_REPLACE,
+            LocalTime::mills() as i64,
+        )?));
+
+        Ok(Some((entries, dst_path)))
+    }
+
+    /// Plan a restore out of the bin and report the destination the caller
+    /// reads the restored status from once the entries are installed, plus
+    /// whether an existing destination is replaced.
+    pub fn plan_restore_trash(
+        &self,
+        trash_path: &str,
+        dst: Option<&str>,
+        overwrite: bool,
+    ) -> FsResult<(Vec<JournalEntry>, String, bool)> {
+        if !trash::is_trash_entry_path(trash_path) {
+            return err_ext!(FsError::invalid_argument(format!(
+                "{} is not a trash entry",
+                trash_path
+            )));
+        }
+
+        let src_inp = InodePath::resolve(self.root_ptr(), trash_path, &self.store)?;
+        let default_dst = dst.is_none() || dst.is_some_and(|value| value.is_empty());
+        let dst = self.resolve_restore_dst(&src_inp, dst)?;
+
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst, &self.store)?;
+        let replaces = dst_inp.get_last_inode().is_some();
+        if replaces && !overwrite {
+            return err_ext!(FsError::file_exists(&dst));
+        }
+        if !dst_inp
+            .get_inode(-2)
+            .map(|parent| parent.is_dir())
+            .unwrap_or(false)
+        {
+            if default_dst {
+                return err_ext!(FsError::invalid_argument(format!(
+                    "cannot restore {} to its origin {}: parent directory {} does not exist; restore the parent directory first",
+                    trash_path,
+                    dst,
+                    dst_inp.get_parent_path()
+                )));
+            }
+            return err_ext!(FsError::file_not_found(dst_inp.get_parent_path()));
+        }
+
+        // The RESTORE flag clears the trash markers as part of the same
+        // persisted mutation, so a crash can never leave an entry inside the
+        // bin without its origin.
+        let mut flags = RenameFlags::RESTORE;
+        if !overwrite {
+            flags |= RenameFlags::NO_REPLACE;
+        }
+
+        let entry = self.plan_rename(&src_inp, &dst_inp, flags, LocalTime::mills() as i64)?;
+        Ok((vec![JournalEntry::Rename(entry)], dst, replaces))
+    }
+
+    /// Plan the staging of named recycle-bin entries into `/.Trash/.pending`.
+    ///
+    /// Planning sees the tree as it is now, so a destination already claimed by
+    /// an earlier entry of the same batch is skipped instead of producing two
+    /// renames into one name.
+    pub fn plan_stage_trash_entries(
+        &self,
+        rel_paths: &[String],
+    ) -> FsResult<(Vec<JournalEntry>, u64)> {
+        if rel_paths.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut entries = self.plan_ensure_dir(trash::TRASH_PENDING_ROOT)?;
+        let mtime = LocalTime::mills() as i64;
+        let mut claimed = HashSet::new();
+        let mut staged = 0;
+
+        for rel_path in rel_paths {
+            let Some((_, name)) = trash::split_entry_rel_path(rel_path) else {
+                continue;
+            };
+            let src_path = trash::trash_path(rel_path);
+            let dst_path = trash::pending_entry_path(name);
+
+            let src = match InodePath::resolve(self.root_ptr(), &src_path, &self.store) {
+                Ok(inp) => inp,
+                Err(e) => {
+                    debug!("stage: skip unresolvable trash entry {}: {}", src_path, e);
+                    continue;
+                }
+            };
+            if src.get_last_inode().is_none() {
+                continue;
+            }
+
+            let dst = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+            if dst.get_last_inode().is_some() || !claimed.insert(dst_path.clone()) {
+                debug!("stage: {} is already staged", dst_path);
+                continue;
+            }
+
+            entries.push(JournalEntry::Rename(self.plan_rename(
+                &src,
+                &dst,
+                RenameFlags::NO_REPLACE,
+                mtime,
+            )?));
+            staged += 1;
+        }
+
+        Ok((entries, staged))
+    }
+
+    /// Plan the removal of checkpoint directories that no longer hold any
+    /// entry. Returns the entries, the number of directories planned for
+    /// removal and the name of the last source examined.
+    pub fn plan_prune_empty_trash_checkpoints(
+        &self,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> FsResult<(Vec<JournalEntry>, u64, Option<String>)> {
+        let limit = limit.max(1);
+        let Some(root) = self.trash_root()? else {
+            return Ok((Vec::new(), 0, None));
+        };
+        let Dir(dir) = root.as_ref() else {
+            return err_ext!(FsError::invalid_argument(format!(
+                "{} exists and is not a directory",
+                trash::TRASH_ROOT
+            )));
+        };
+
+        let mtime = LocalTime::mills() as i64;
+        let mut entries = Vec::new();
+        let mut removed = 0;
+        let mut after = start_after.map(str::to_string);
+        for _ in 0..limit {
+            let Some(source) = Self::next_trash_source(dir, after.as_deref()) else {
+                return Ok((entries, removed, None));
+            };
+            after = Some(source.name.clone());
+            if !source.checkpoint {
+                continue;
+            }
+            let path = trash::checkpoint_path(&source.name);
+            let inp = InodePath::resolve(self.root_ptr(), &path, &self.store)?;
+            let Some(inode) = inp.get_last_inode() else {
+                continue;
+            };
+            if inode.is_dir() && inode.child_len() == 0 {
+                entries.push(JournalEntry::Delete(self.plan_delete(&inp, false, mtime)?));
+                removed += 1;
+            }
+        }
+        Ok((entries, removed, after))
     }
 }

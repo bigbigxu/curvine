@@ -1288,7 +1288,7 @@ impl InodeStore {
             .save_last_inode_id(last_inode_id)
             .and_then(|_| self.store.db.flush(true));
         let flush_ms = spend.used_ms();
-        let result = flushed.and_then(|_| self.store.db.create_flushed_checkpoint(id));
+        let result = flushed.and_then(|_| self.store.db.create_flushed_checkpoint(id, false));
 
         if let Ok(metrics) = Master::get_metrics() {
             metrics.record_checkpoint(flush_ms, spend.used_ms(), result.is_ok());

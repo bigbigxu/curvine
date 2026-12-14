@@ -15,34 +15,28 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::common::UfsFactory;
-use crate::master::fs::MasterFilesystem;
-use crate::master::journal::ufs_loader::export_transfer_client;
+use crate::master::journal::ufs_loader::{export_transfer_client, JournalLog};
 use crate::master::journal::*;
-use crate::master::meta::inode::InodeView::File;
-use crate::master::meta::inode::{InodePath, InodeView};
-use crate::master::meta::InodeId;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::{err_box, CommonResult};
-use curvine_error::FsError;
-use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
-use curvine_raft::raft::{FollowerReadinessMonitor, RaftClient, RaftResult, RaftUtils};
+use curvine_raft::raft::{FollowerReadinessMonitor, RaftResult, RaftUtils};
 use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::channel::{AsyncChannel, AsyncReceiver, AsyncSender, CallChannel};
 use curvine_runtime::sync::AtomicCounter;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
 use raft::StateRole;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
-use std::{fs, mem};
 
 // Replay the master metadata operation log.
 #[derive(Clone)]
@@ -54,6 +48,7 @@ pub struct JournalLoader {
     log_store: RocksLogStorage,
     sender: AsyncSender<ApplyMsg>,
     fsm_state: Arc<Mutex<FsmState>>,
+    applier: JournalApplier,
     retain_checkpoint_num: usize,
     ignore_reply_error: bool,
     batch_size: u64,
@@ -74,8 +69,6 @@ impl JournalLoader {
         cluster_conf: &ClusterConf,
     ) -> CommonResult<Self> {
         let rt = conf.create_runtime();
-        let client = RaftClient::from_conf(rt.clone(), conf);
-        let journal_writer = Arc::new(JournalWriter::new(true, client, conf)?);
         let log_store = RocksLogStorage::from_conf(conf, false);
         Self::build(
             rt,
@@ -84,11 +77,11 @@ impl JournalLoader {
             conf,
             cluster_conf,
             log_store,
-            journal_writer,
             FollowerReadinessMonitor::default(),
             true,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicCounter::new(0)),
+            None,
         )
     }
 
@@ -100,10 +93,10 @@ impl JournalLoader {
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
         log_store: RocksLogStorage,
-        journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         term: Arc<AtomicU64>,
         applied_term: Arc<AtomicCounter>,
+        slots: Option<Arc<ResultSlots>>,
     ) -> CommonResult<Self> {
         Self::build(
             rt,
@@ -112,11 +105,11 @@ impl JournalLoader {
             conf,
             cluster_conf,
             log_store,
-            journal_writer,
             follower_readiness,
             false,
             term,
             applied_term,
+            slots,
         )
     }
 
@@ -128,16 +121,16 @@ impl JournalLoader {
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
         log_store: RocksLogStorage,
-        journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         testing: bool,
         term: Arc<AtomicU64>,
         applied_term: Arc<AtomicCounter>,
+        slots: Option<Arc<ResultSlots>>,
     ) -> CommonResult<Self> {
-        // The replayer owns the UFS side effects, so it needs the same log,
-        // writer and watermarks the apply loop uses. The write-back itself is
-        // dispatched to the transfer service, looped back to this master's own
-        // RPC endpoint when transfer runs embedded.
+        // The replayer owns the UFS side effects, so it needs the same log and
+        // watermarks the apply loop uses. The write-back itself is dispatched to
+        // the transfer service, looped back to this master's own RPC endpoint
+        // when transfer runs embedded.
         let fsm_state = Arc::new(Mutex::new(FsmState::default()));
         let ufs_factory = Arc::new(UfsFactory::with_rt(&cluster_conf.client, rt.clone()));
         let transfer = export_transfer_client(cluster_conf, rt.clone())?;
@@ -147,11 +140,18 @@ impl JournalLoader {
             transfer,
             fs_dir.clone(),
             conf,
-            log_store.clone(),
-            journal_writer.clone(),
+            JournalLog::RaftRs(log_store.clone()),
             fsm_state.clone(),
         )?;
         let (sender, receiver) = AsyncChannel::new(conf.writer_channel_size).split();
+        let mut applier = JournalApplier::new(
+            fs_dir.clone(),
+            mnt_mgr.mount_table().clone(),
+            fsm_state.clone(),
+        );
+        if let Some(slots) = slots {
+            applier = applier.with_result_slots(slots);
+        }
         let loader = Self {
             node_id: conf.node_id()?,
             fs_dir,
@@ -160,6 +160,7 @@ impl JournalLoader {
             log_store,
             sender,
             fsm_state,
+            applier,
             retain_checkpoint_num: conf.retain_checkpoint_num,
             ignore_reply_error: conf.ignore_reply_error,
             batch_size: conf.scan_batch_size,
@@ -292,15 +293,7 @@ impl JournalLoader {
             description: "Before one journal operation is replayed",
             context: {"op_id" => entry.op_id() as i64},
         }
-        {
-            let fs_dir = self.fs_dir.read();
-            fs_dir.update_op_id(entry.op_id());
-            if let Some(inode_id) = entry.inode_id() {
-                fs_dir.update_last_inode_id(inode_id)?;
-            }
-        }
-
-        let result = self.apply_entry(entry.clone());
+        let result = self.applier.apply_op(entry).map(|_| ());
         crate::fault_point! {
             sync,
             name: "master.replay.after_entry",
@@ -798,345 +791,7 @@ impl JournalLoader {
     }
 
     pub fn apply_entry(&self, entry: JournalEntry) -> CommonResult<()> {
-        debug!("replay entry: {:?}", entry);
-
-        match entry {
-            JournalEntry::Mkdir(e) => self.mkdir(e),
-
-            JournalEntry::CreateFile(e) => self.create_file(e),
-
-            JournalEntry::OverWriteFile(e) => self.overwrite_file(e),
-
-            JournalEntry::AddBlock(e) => self.add_block(e),
-
-            JournalEntry::CompleteFile(e) => self.complete_file(e),
-
-            JournalEntry::Rename(e) => self.rename(e),
-
-            JournalEntry::Delete(e) => self.delete(e),
-
-            JournalEntry::Free(e) => self.free(e),
-
-            JournalEntry::CacheInvalidation(e) => self.cache_invalidation(e),
-
-            JournalEntry::ReopenFile(e) => self.reopen_file(e),
-
-            JournalEntry::Mount(e) => self.mount(e),
-
-            JournalEntry::UnMount(e) => self.unmount(e),
-
-            JournalEntry::SetAttr(e) => self.set_attr(e),
-
-            JournalEntry::Symlink(e) => self.symlink(e),
-
-            JournalEntry::Link(e) => self.link(e),
-
-            JournalEntry::SetLocks(e) => self.set_locks(e),
-            JournalEntry::ReleaseWriter(e) => self.release_writer(e),
-
-            JournalEntry::BindMount(e) => self.bind_mount(e),
-
-            JournalEntry::UfsApplied(e) => self.ufs_applied(e),
-
-            JournalEntry::TrashPurge(e) => self.trash_purge(e),
-
-            _ => Ok(()),
-        }
-    }
-
-    fn trash_purge(&self, entry: TrashPurgeEntry) -> CommonResult<()> {
-        debug!(
-            "TrashPurge: entry={} paths={}",
-            entry.entry,
-            entry.paths.len()
-        );
-
-        let mut fs_dir = self.fs_dir.write();
-        let res = fs_dir.purge_paths(&entry.paths, entry.mtime)?;
-        debug!(
-            "TrashPurge: entry={} removed inodes={} bytes={}",
-            entry.entry, res.inodes, res.bytes
-        );
-        Ok(())
-    }
-
-    fn cache_invalidation(&self, entry: CacheInvalidationEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        fs_dir.store.apply_cache_invalidations(entry.inodes)
-    }
-
-    fn mkdir(&self, entry: MkdirEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), entry.path, &fs_dir.store)?;
-        let name = inp.name().to_string();
-        let _ = fs_dir.add_last_inode(inp, InodeView::new_dir(name, entry.dir))?;
-        Ok(())
-    }
-
-    fn create_file(&self, entry: CreateFileEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-
-        if inp.is_full() {
-            warn!("create_file: file already exists: {:?}", entry);
-            return Ok(());
-        }
-        let name = inp.name().to_string();
-        let _ = fs_dir.add_last_inode(inp, InodeView::new_file(name, entry.file))?;
-        Ok(())
-    }
-
-    fn reopen_file(&self, entry: ReopenFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-
-        let mut inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("reopen_file: file not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-        let _ = mem::replace(file, entry.file);
-
-        fs_dir
-            .store
-            .apply_reopen_file(inode.as_ref(), &writers_before)?;
-
-        Ok(())
-    }
-
-    fn overwrite_file(&self, entry: OverWriteFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-
-        let mut inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("overwrite_file: file not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-        let _ = mem::replace(file, entry.file);
-
-        fs_dir
-            .store
-            .apply_overwrite_file(inode.as_ref(), &writers_before)?;
-
-        Ok(())
-    }
-
-    fn add_block(&self, entry: AddBlockEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-
-        let inode_id = entry.blocks.first().map(|v| InodeId::get_id(v.id));
-
-        let mut inode = match MasterFilesystem::resolve_file_inode(&fs_dir, &entry.path, inode_id) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("add_block: file not found: {:?} {}", entry, e);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let _ = mem::replace(&mut file.blocks, entry.blocks);
-        fs_dir
-            .store
-            .apply_new_block(inode.as_ref(), &entry.commit_block)?;
-
-        Ok(())
-    }
-
-    fn complete_file(&self, entry: CompleteFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-
-        let mut inode =
-            match MasterFilesystem::resolve_file_inode(&fs_dir, &entry.path, Some(entry.file.id)) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("complete_file: file not found: {:?} {}", entry, e);
-                    return Ok(());
-                }
-            };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-
-        let _ = mem::replace(file, entry.file);
-        // Update block location
-        fs_dir
-            .store
-            .apply_complete_file(inode.as_ref(), &writers_before, &entry.commit_blocks)?;
-
-        Ok(())
-    }
-    pub fn rename(&self, entry: RenameEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let entry_src = entry.src;
-        let src_inp = InodePath::resolve(fs_dir.root_ptr(), &entry_src, &fs_dir.store)?;
-        let dst_inp = InodePath::resolve(fs_dir.root_ptr(), entry.dst, &fs_dir.store)?;
-        if src_inp.get_last_inode().is_none() {
-            warn!("Rename: source path not found: {}", entry_src);
-            return Ok(());
-        }
-        fs_dir.unprotected_rename(
-            &src_inp,
-            &dst_inp,
-            entry.mtime,
-            RenameFlags::new(entry.flags),
-            if RenameFlags::new(entry.flags).exchange_mode()
-                && entry.src_inode_id != 0
-                && entry.dst_inode_id != 0
-            {
-                Some((entry.src_inode_id, entry.dst_inode_id))
-            } else {
-                None
-            },
-        )?;
-
-        Ok(())
-    }
-
-    pub fn delete(&self, entry: DeleteEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let entry_path = entry.path;
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry_path, &fs_dir.store)?;
-        if inp.get_last_inode().is_none() {
-            warn!("Delete: path not found: {}", entry_path);
-            return Ok(());
-        }
-        fs_dir.unprotected_delete(&inp, entry.mtime)?;
-        Ok(())
-    }
-
-    pub fn free(&self, entry: FreeEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-        let Some(inode) = inp.get_last_inode() else {
-            warn!("Free: path not found: {:?}", entry);
-            return Ok(());
-        };
-        fs_dir.unprotected_free(inode, entry.mtime, entry.recursive)?;
-        Ok(())
-    }
-
-    pub fn mount(&self, entry: MountEntry) -> CommonResult<()> {
-        self.mnt_mgr.unprotected_add_mount(entry.info.clone())?;
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_store_mount(entry.info)?;
-        Ok(())
-    }
-
-    pub fn bind_mount(&self, entry: MountEntry) -> CommonResult<()> {
-        self.mnt_mgr
-            .unprotected_add_bind_mount(entry.info.clone())?;
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_store_bind_mount(entry.info)?;
-        Ok(())
-    }
-
-    pub fn unmount(&self, entry: UnMountEntry) -> CommonResult<()> {
-        if !self.mnt_mgr.has_mounted(entry.id)? {
-            warn!("Unmount: id already unmounted: {:?}", entry);
-            return Ok(());
-        }
-        self.mnt_mgr.unprotected_umount_by_id(entry.id)?;
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_unmount(entry.id)?;
-        Ok(())
-    }
-
-    pub fn set_attr(&self, entry: SetAttrEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-        let last_inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("SetAttr: path not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-
-        fs_dir.unprotected_set_attr(last_inode, entry.opts)?;
-        Ok(())
-    }
-
-    pub fn symlink(&self, entry: SymlinkEntry) -> CommonResult<()> {
-        let link_path = entry.link;
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &link_path, &fs_dir.store)?;
-        match fs_dir.unprotected_symlink(inp, entry.new_inode, entry.force) {
-            Ok(_) => Ok(()),
-            Err(FsError::FileAlreadyExists(_)) => {
-                warn!("Symlink: file already exists: {:?}", link_path);
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub fn link(&self, entry: LinkEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let old_path = InodePath::resolve(fs_dir.root_ptr(), &entry.src_path, &fs_dir.store)?;
-        let new_path = InodePath::resolve(fs_dir.root_ptr(), &entry.dst_path, &fs_dir.store)?;
-
-        // Get the original inode ID
-        let original_inode_id = match old_path.get_last_inode() {
-            Some(inode) => inode.id(),
-            None => {
-                warn!("Link: source path not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-
-        if let Some(mut inode_ptr) = old_path.get_last_inode() {
-            if let File(_) = inode_ptr.as_mut() {
-                inode_ptr.incr_nlink(entry.mtime);
-            }
-        }
-
-        match fs_dir.unprotected_link(new_path, original_inode_id, entry.mtime as u64) {
-            Ok(_) => Ok(()),
-            Err(FsError::FileAlreadyExists(_)) => {
-                warn!("Link: dst_path already exists: {:?}", entry);
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub fn set_locks(&self, entry: SetLocksEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let before = fs_dir.store.get_locks(entry.ino)?.session_owned_clients();
-        fs_dir
-            .store
-            .apply_set_locks(entry.ino, &before, &entry.locks)
-    }
-
-    pub fn release_writer(&self, entry: ReleaseWriterEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.release_writer(entry.ino, &entry.client)?;
-        Ok(())
-    }
-
-    pub fn ufs_applied(&self, entry: UfsAppliedEntry) -> CommonResult<()> {
-        let mut lock = self.fsm_state()?;
-        if entry.index <= lock.ufs_applied.index {
-            return Ok(());
-        }
-        lock.ufs_applied = AppliedIndex {
-            op_id: entry.op_id,
-            rpc_id: entry.rpc_id,
-            term: entry.term,
-            index: entry.index,
-        };
-        self.refresh_fsm_metrics(&lock);
-        Ok(())
+        self.applier.apply_entry(entry).map(|_| ())
     }
 
     /// The UFS side-effect loader. It carries the replay wiring, so tests replay
@@ -1313,7 +968,7 @@ mod tests {
     use super::*;
     use crate::master::meta::inode::InodeDir;
     use curvine_config::{ClusterConf, MasterConf};
-    use curvine_error::FsResult;
+    use curvine_error::{FsError, FsResult};
     use curvine_model::{AccessMode, MountOptions, WriteType};
     use curvine_runtime::common::Utils;
 

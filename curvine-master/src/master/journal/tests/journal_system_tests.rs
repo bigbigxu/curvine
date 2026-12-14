@@ -257,7 +257,7 @@ mod recovery_metrics_tests {
         };
         let js = JournalSystem::from_conf(&conf)?;
         let loader = js.journal_loader();
-        let log = js.raft_journal.log_store().clone();
+        let log = js.log_store().clone();
         log.append(
             &(1..=13)
                 .map(|index| Entry {

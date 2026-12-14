@@ -14,8 +14,8 @@
 
 use crate::common::UfsFactory;
 use crate::master::journal::{
-    CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry, JournalWriter, MkdirEntry,
-    ReleaseWriterEntry, RenameEntry,
+    CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry, MkdirEntry, Mutator,
+    ReleaseWriterEntry, RenameEntry, UfsAppliedEntry,
 };
 use crate::master::meta::inode::InodeDir;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
@@ -25,6 +25,10 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::{TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER};
+use curvine_openraft::log::RocksLogStore;
+use curvine_openraft::openraft_core::entry::{EntryPayload, RaftEntry};
+use curvine_openraft::openraft_core::storage::RaftLogReader;
+use curvine_openraft::Entry as OpenRaftEntry;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
 use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
 use curvine_runtime::common::DurationUnit;
@@ -34,8 +38,57 @@ use curvine_unified_fs::MountValue;
 use log::{debug, error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+/// The journal the replayer reads its work queue from.
+///
+/// Both backends hand back the entry at one index or nothing: a missing index
+/// is the hole the replayer must not step over, so the reader never widens the
+/// window.
+#[derive(Clone)]
+pub(crate) enum JournalLog {
+    RaftRs(RocksLogStorage),
+    OpenRaft(RocksLogStore),
+}
+
+impl JournalLog {
+    /// The entry at `index`, or `None` when it is not on disk.
+    async fn entry_at(&self, index: u64) -> CommonResult<Option<Entry>> {
+        match self {
+            JournalLog::RaftRs(store) => match store.scan_entries(index, index + 1) {
+                Ok(mut entries) => Ok(entries.pop().filter(|entry| entry.index == index)),
+                Err(e) => err_box!("cannot scan journal entry {}: {}", index, e),
+            },
+            JournalLog::OpenRaft(store) => {
+                let mut store = store.clone();
+                match store.try_get_log_entries(index..index + 1).await {
+                    Ok(entries) => Ok(entries.into_iter().next().map(to_raft_entry)),
+                    Err(e) => err_box!("cannot read journal entry {}: {}", index, e),
+                }
+            }
+        }
+    }
+}
+
+/// An openraft entry as the raft-rs entry the replay path reads.
+fn to_raft_entry(entry: OpenRaftEntry) -> Entry {
+    let log_id = entry.log_id();
+    let data = match entry.payload {
+        EntryPayload::Normal(command) => command.as_bytes().to_vec(),
+        // A blank or membership entry carries no metadata op, so the replayer
+        // only advances its watermark past it.
+        _ => Vec::new(),
+    };
+
+    Entry {
+        entry_type: EntryType::EntryNormal.into(),
+        term: log_id.leader_id.term,
+        index: log_id.index,
+        data,
+        ..Default::default()
+    }
+}
 
 /// Result of replaying one raft entry in the background worker.
 enum Step {
@@ -101,8 +154,11 @@ pub struct UfsLoader {
     stopped: Arc<AtomicBool>,
     /// The log is the work queue: `(ufs_applied, applied]` needs its UFS side
     /// effects, and this worker reads it directly instead of buffering entries.
-    log_store: RocksLogStorage,
-    journal_writer: Arc<JournalWriter>,
+    log_store: JournalLog,
+    /// Installed once the commit backend exists, which is after this loader is
+    /// built. Weak because the mutator owns the applier that installs into the
+    /// tree this loader reads.
+    mutator: OnceLock<Weak<Mutator>>,
     fsm_state: Arc<Mutex<FsmState>>,
     retry_interval: Duration,
     metrics: &'static MasterMetrics,
@@ -135,8 +191,7 @@ impl UfsLoader {
         transfer: TransferClient,
         fs_dir: SyncFsDir,
         conf: &JournalConf,
-        log_store: RocksLogStorage,
-        journal_writer: Arc<JournalWriter>,
+        log_store: JournalLog,
         fsm_state: Arc<Mutex<FsmState>>,
     ) -> CommonResult<Self> {
         let copy_timeout = match DurationUnit::from_str(&conf.ufs_copy_timeout) {
@@ -159,7 +214,7 @@ impl UfsLoader {
             is_leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             log_store,
-            journal_writer,
+            mutator: OnceLock::new(),
             fsm_state,
             retry_interval: Duration::from_secs(conf.retry_interval_secs),
             metrics: Master::get_metrics()?,
@@ -175,6 +230,11 @@ impl UfsLoader {
     /// Ask the replayer to exit. It notices within one poll interval.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+    }
+
+    /// Install the write path the watermark marker commits through.
+    pub fn set_mutator(&self, mutator: &Arc<Mutator>) {
+        let _ = self.mutator.set(Arc::downgrade(mutator));
     }
 
     fn fsm_state_snapshot(&self) -> CommonResult<FsmState> {
@@ -228,27 +288,26 @@ impl UfsLoader {
             return self.idle().await;
         }
 
-        // Exactly one entry per cycle. `scan_entries` silently skips a missing
-        // key, so a wider window could advance `ufs_applied` past side effects
-        // that never ran; a single index makes the hole impossible to miss, and
+        // Exactly one entry per cycle. A reader silently skips a missing key, so
+        // a wider window could advance `ufs_applied` past side effects that
+        // never ran; a single index makes the hole impossible to miss, and
         // losing leadership then abandons at most one entry.
         let next = from + 1;
-        let mut entries = match self.log_store.scan_entries(next, next + 1) {
-            Ok(entries) => entries,
+        let entry = match self.log_store.entry_at(next).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                self.report_gap(from, next);
+                return self.idle().await;
+            }
             Err(e) => {
                 error!(
-                    "ufs replay: scanning journal entry {} failed, retrying: {}",
+                    "ufs replay: reading journal entry {} failed, retrying: {}",
                     next, e
                 );
                 return self.sleep_or_stop().await;
             }
         };
-        if entries.len() != 1 || entries[0].index != next {
-            self.report_gap(from, next);
-            return self.idle().await;
-        }
 
-        let entry = entries.remove(0);
         match self.replay_one(&entry).await {
             Step::Applied(reached) => {
                 self.record_watermark(reached);
@@ -348,10 +407,17 @@ impl UfsLoader {
         let Some(applied) = reached else {
             return;
         };
-        if let Err(e) =
-            self.journal_writer
-                .log_ufs_applied(applied.op_id, applied.term, applied.index)
-        {
+        let Some(mutator) = self.mutator.get().and_then(Weak::upgrade) else {
+            return;
+        };
+
+        let entry = UfsAppliedEntry {
+            op_id: applied.op_id,
+            rpc_id: 0,
+            term: applied.term,
+            index: applied.index,
+        };
+        if let Err(e) = mutator.commit_ufs_applied(entry) {
             warn!(
                 "ufs replay: recording watermark {} failed, continuing: {}",
                 applied.index, e

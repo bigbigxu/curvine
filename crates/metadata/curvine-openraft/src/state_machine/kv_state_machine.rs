@@ -163,6 +163,7 @@ impl KVStateMachine {
                 apply_state: ApplyState {
                     applied,
                     ufs_applied: applied,
+                    op_id: 0,
                 },
             },
         })
@@ -792,6 +793,7 @@ mod tests {
             ApplyState {
                 applied: Some(log_id(8)),
                 ufs_applied: Some(log_id(8)),
+                op_id: 0,
             },
         );
 

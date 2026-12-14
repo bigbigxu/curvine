@@ -18,11 +18,17 @@ pub use self::journal_writer::{JournalRecord, JournalWriter};
 mod journal_loader;
 pub use self::journal_loader::JournalLoader;
 
+mod journal_applier;
+pub use self::journal_applier::{InstallResults, JournalApplier, ResultSlots};
+
+mod mutator;
+pub use self::mutator::Mutator;
+
 mod entry;
 pub use self::entry::*;
 
 mod journal_system;
-pub use self::journal_system::JournalSystem;
+pub use self::journal_system::{JournalStore, JournalSystem};
 
 mod sender_task;
 pub use self::sender_task::SenderTask;

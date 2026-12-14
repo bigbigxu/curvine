@@ -72,7 +72,7 @@ impl<'a> IntoIterator for &'a ListResult {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FreeResult {
     pub inodes: i64,
     pub bytes: i64,
@@ -87,7 +87,7 @@ impl FreeResult {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DeleteResult {
     // Number of file inodes removed. Directories are excluded so the value is
     // comparable with FreeResult stats produced by cache-mode free.
