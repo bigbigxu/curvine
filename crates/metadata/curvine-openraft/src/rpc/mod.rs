@@ -17,3 +17,6 @@ pub use self::raft_client::*;
 
 mod raft_code;
 pub use raft_code::RaftCode;
+
+mod raft_server;
+pub use raft_server::RaftServer;
