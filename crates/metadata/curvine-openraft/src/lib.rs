@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Standalone openraft capability lab.
-//!
-//! Built as part of the default workspace members.
+use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
+
+pub mod codec;
+pub mod log;
 
 mod lab_error;
 pub use lab_error::LabError;
@@ -22,4 +23,21 @@ pub use lab_error::LabError;
 mod types;
 pub use types::*;
 
-pub type LabResult<T> = std::result::Result<T, LabError>;
+mod proto_utils;
+pub use self::proto_utils::ProtoUtils;
+
+mod raft_utils;
+pub use raft_utils::RaftUtils;
+
+mod conf;
+pub use conf::JournalConfExt;
+
+pub type LabResult<T> = Result<T, LabError>;
+pub type IoResult<T> = Result<T, std::io::Error>;
+
+pub type Config = LabTypeConfig;
+pub type Entry = EntryOf<Config>;
+pub type LogId = LogIdOf<Config>;
+pub type Vote = VoteOf<Config>;
+
+pub type LabRaft<SM> = openraft_core::Raft<Config, SM>;
