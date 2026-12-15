@@ -16,6 +16,7 @@ use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
 pub mod codec;
 pub mod log;
+pub mod rpc;
 pub mod state_machine;
 
 mod lab_error;
@@ -29,6 +30,9 @@ pub use self::proto_utils::ProtoUtils;
 
 mod raft_utils;
 pub use raft_utils::RaftUtils;
+
+mod lab_group;
+pub use lab_group::LabGroup;
 
 mod conf;
 pub use conf::JournalConfExt;
