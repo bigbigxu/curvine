@@ -16,6 +16,7 @@ use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
 pub mod codec;
 pub mod log;
+pub mod state_machine;
 
 mod lab_error;
 pub use lab_error::LabError;
