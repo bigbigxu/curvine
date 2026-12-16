@@ -13,3 +13,4 @@
 // limitations under the License.
 
 mod sender_task;
+pub use self::sender_task::SenderTask;

@@ -24,7 +24,7 @@ use curvine_runtime::common::{TimeSpent, Utils};
 use curvine_runtime::sync::channel::BlockingReceiver;
 use tokio::runtime::Handle;
 
-use crate::master::journal::{JournalBatch, JournalEntry};
+use crate::master::journal::{JournalBatch, JournalEntry, JournalRecord};
 use crate::master::{Master, MasterMetrics};
 
 pub struct SenderTask<SM: StateMachine<RocksLogStore>> {
@@ -56,7 +56,7 @@ impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
         })
     }
 
-    pub fn spawn(self, receiver: BlockingReceiver<JournalEntry>) -> FsResult<JoinHandle<()>> {
+    pub fn spawn(self, receiver: BlockingReceiver<JournalRecord>) -> FsResult<JoinHandle<()>> {
         let runtime = Handle::try_current().map_err(|e| {
             FsError::common(format!(
                 "openraft journal sender requires a tokio runtime: {e}"
@@ -73,19 +73,19 @@ impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
     }
 
     fn loop0(
-        receiver: BlockingReceiver<JournalEntry>,
+        receiver: BlockingReceiver<JournalRecord>,
         runtime: Handle,
         mut task: Self,
     ) -> FsResult<()> {
         loop {
             match receiver.try_recv() {
-                Ok(entry) => task.process(Some(entry), &runtime)?,
+                Ok(record) => task.process(Some(record), &runtime)?,
 
                 Err(TryRecvError::Empty) => {
                     task.process(None, &runtime)?;
 
                     match receiver.recv() {
-                        Some(entry) => task.process(Some(entry), &runtime)?,
+                        Some(record) => task.process(Some(record), &runtime)?,
                         None => return Ok(()),
                     }
                 }
@@ -98,8 +98,8 @@ impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
         }
     }
 
-    fn process(&mut self, entry: Option<JournalEntry>, runtime: &Handle) -> FsResult<()> {
-        let Some(entry) = entry else {
+    fn process(&mut self, record: Option<JournalRecord>, runtime: &Handle) -> FsResult<()> {
+        let Some((entry, _)) = record else {
             return self.flush(runtime);
         };
 

@@ -84,7 +84,9 @@ impl JournalLoader {
     ) -> CommonResult<Self> {
         let rt = conf.create_runtime();
         let client = RaftClient::from_conf(rt.clone(), conf);
-        let journal_writer = Arc::new(JournalWriter::new(true, client, conf)?);
+        let journal_writer = Arc::new(JournalWriter::new(true, conf, |receiver, node_id| {
+            SenderTask::new(client, conf, 0, node_id)?.spawn(receiver)
+        })?);
         let log_store = RocksLogStorage::from_conf(conf, false);
         Self::build(
             rt,

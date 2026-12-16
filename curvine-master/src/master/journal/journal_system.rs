@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::master::fs::{MasterFilesystem, WorkerManager};
-use crate::master::journal::{JournalLoader, JournalWriter};
+use crate::master::journal::{JournalLoader, JournalWriter, SenderTask};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::store::InodeStore;
 use crate::master::meta::FsDir;
@@ -97,7 +97,11 @@ impl JournalSystem {
     ) -> FsResult<FsInitParts> {
         let worker_manager = SyncWorkerManager::new(WorkerManager::new(conf)?);
         let client = RaftClient::from_conf(rt.clone(), &conf.journal);
-        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, &conf.journal)?);
+        let journal_writer = Arc::new(JournalWriter::new(
+            conf.testing,
+            &conf.journal,
+            |receiver, node_id| SenderTask::new(client, &conf.journal, 0, node_id)?.spawn(receiver),
+        )?);
 
         let ttl_bucket_list = Arc::new(TtlBucketList::new(
             conf.master.ttl_bucket_interval_ms() as i64

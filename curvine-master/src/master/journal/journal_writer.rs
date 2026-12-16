@@ -25,7 +25,6 @@ use curvine_model::{
     CommitBlock, FileLock, LeaderSnapshotInfo, MountInfo, RenameFlags, SetAttrOpts,
 };
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::raft::RaftClient;
 use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
 use curvine_runtime::sync::{AtomicBool, AtomicCounter};
@@ -34,7 +33,8 @@ use std::sync::Mutex;
 
 /// A journal entry plus the metadata-restore epoch its handler observed while
 /// mutating the tree. `None` means the entry was not pre-applied locally and
-/// must always be replayed.
+/// must always be replayed. The openraft sender ignores the epoch and stamps
+/// its batch-level session instead.
 pub type JournalRecord = (JournalEntry, Option<u64>);
 
 // Write metadata operation logs.
@@ -55,15 +55,20 @@ pub struct JournalWriter {
 }
 
 impl JournalWriter {
-    pub fn new(testing: bool, client: RaftClient, conf: &JournalConf) -> FsResult<Self> {
+    /// `spawn_sender` receives the journal receiver and node id so the caller
+    /// can start the backend's `SenderTask`. In testing mode the receiver stays
+    /// with the writer for `take_entries`.
+    pub fn new(
+        testing: bool,
+        conf: &JournalConf,
+        spawn_sender: impl FnOnce(BlockingReceiver<JournalRecord>, u64) -> FsResult<()>,
+    ) -> FsResult<Self> {
         let node_id = conf.node_id()?;
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
 
         let receiver = if !testing {
-            // Start the send log thread.
-            let task = SenderTask::new(client, conf, 0, node_id)?;
-            task.spawn(receiver)?;
+            spawn_sender(receiver, node_id)?;
             None
         } else {
             Some(Mutex::new(receiver))
@@ -552,6 +557,7 @@ mod tests {
     use crate::master::quota::eviction::evictor::{Evictor, LRUEvictor};
     use crate::master::quota::eviction::EvictionConf;
     use curvine_config::{ClusterConf, RaftPeer};
+    use curvine_raft::raft::RaftClient;
     use curvine_runtime::common::DurationUnit;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -579,7 +585,9 @@ mod tests {
 
         let rt = conf.journal.create_runtime();
         let client = RaftClient::from_conf(rt, &conf.journal);
-        JournalWriter::new(true, client, &conf.journal)
+        JournalWriter::new(true, &conf.journal, |receiver, node_id| {
+            SenderTask::new(client, &conf.journal, 0, node_id)?.spawn(receiver)
+        })
     }
 
     fn build_fs_dir(conf: &ClusterConf, writer: Arc<JournalWriter>) -> FsResult<FsDir> {
@@ -685,6 +693,32 @@ mod tests {
             "failed snapshot must not consume the entry count"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn backend_spawn_receives_shared_channel_and_node_id() -> FsResult<()> {
+        let conf = test_conf("backend_sender_spawn");
+        let started: Arc<Mutex<Option<(u64, BlockingReceiver<JournalRecord>)>>> =
+            Arc::new(Mutex::new(None));
+        let started_for_spawn = started.clone();
+        let writer = JournalWriter::new(false, &conf.journal, move |receiver, node_id| {
+            *started_for_spawn.lock().expect("spawn slot lock") = Some((node_id, receiver));
+            Ok(())
+        })?;
+        let writer = Arc::new(writer);
+        let fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        writer.maybe_emit_snapshot(&fs_dir)?;
+
+        let mut started = started.lock().expect("spawn slot lock");
+        let (node_id, receiver) = started.as_mut().expect("backend spawn should run");
+        assert_eq!(*node_id, conf.journal.node_id()?);
+        let (entry, epoch) = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("snapshot entry should be enqueued");
+        assert!(matches!(entry, JournalEntry::Snapshot(_)));
+        assert_eq!(epoch, Some(fs_dir.preapply_epoch()));
         Ok(())
     }
 
