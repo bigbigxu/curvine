@@ -83,6 +83,30 @@ async fn linearizable_read(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_write_reports_commit_before_completion() {
+    let node = start_node().await;
+
+    let handle = node
+        .submit_write(KvCommand::set("k1", "v1").encode())
+        .await
+        .unwrap();
+    let (log_id, complete) = handle.wait_commit().await.unwrap();
+    assert!(log_id.index > 0);
+    assert_eq!(complete.wait().await.unwrap(), LabResponse::Applied);
+    assert_eq!(read(&node, "k1").await, Some(b"v1".to_vec()));
+
+    let handle = node
+        .submit_write(KvCommand::delete("k1").encode())
+        .await
+        .unwrap();
+    let response = handle.wait_complete().await.unwrap();
+    assert_eq!(response, LabResponse::Applied);
+    assert_eq!(read(&node, "k1").await, None);
+
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_node_applies_writes_and_serves_reads() {
     let node = start_node().await;
 

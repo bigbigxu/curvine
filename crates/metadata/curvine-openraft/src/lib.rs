@@ -21,7 +21,7 @@ pub mod snapshot;
 pub mod state_machine;
 
 mod raft_node;
-pub use raft_node::RaftNode;
+pub use raft_node::{CompleteHandle, RaftNode, WriteHandle};
 
 mod lab_error;
 pub use lab_error::LabError;

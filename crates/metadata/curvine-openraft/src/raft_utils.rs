@@ -16,13 +16,23 @@ use std::path::{Component, Path};
 
 use bytes::BytesMut;
 use curvine_core_error::err_box;
+use openraft_core::type_config::alias::LeaderIdOf;
+use openraft_core::vote::RaftLeaderId;
 
-use crate::LabResult;
+use crate::{Config, LabResult, LogId};
 
 /// Helpers that do not belong to any single raft component.
 pub struct RaftUtils;
 
 impl RaftUtils {
+    /// Build a [`LogId`] for the lab leader id `(term, node_id)`.
+    pub fn log_id(term: u64, node_id: u64, index: u64) -> LogId {
+        LogId::new(
+            <LeaderIdOf<Config> as RaftLeaderId>::new(term, node_id),
+            index,
+        )
+    }
+
     pub(crate) fn snapshot_file_path(dir: &str, path: &str) -> LabResult<String> {
         let relative = Path::new(path);
         if relative.as_os_str().is_empty()

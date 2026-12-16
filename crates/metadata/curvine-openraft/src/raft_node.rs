@@ -21,9 +21,12 @@ use curvine_core_error::err_ext;
 use openraft_core::async_runtime::WatchReceiver;
 use openraft_core::base::BoxFuture;
 use openraft_core::errors::{InitializeError, RaftError};
+use openraft_core::impls::ProgressResponder;
 use openraft_core::network::NetSnapshot;
 use openraft_core::raft::linearizable_read::Linearizer;
+use openraft_core::raft::ClientWriteResult;
 use openraft_core::storage::RaftStateMachine;
+use openraft_core::type_config::alias::{LogIdOf, OneshotReceiverOf};
 use openraft_core::{LinearizerOption, OptionalSend, RaftMetrics, RaftNetworkFactory, ReadPolicy};
 
 use crate::conf::JournalConfExt;
@@ -46,6 +49,56 @@ where
     conf: Arc<JournalConf>,
     raft: LabRaft<SM>,
     log_store: LS,
+}
+
+/// A submitted write observed at both openraft progress stages.
+///
+/// [`Self::wait_commit`] returns when a quorum commits the entry, before the
+/// state machine necessarily applies it. The returned [`CompleteHandle`] then
+/// waits for the applied result or the rejection error.
+pub struct WriteHandle {
+    commit_rx: Option<OneshotReceiverOf<Config, LogIdOf<Config>>>,
+    complete_rx: Option<OneshotReceiverOf<Config, ClientWriteResult<Config>>>,
+}
+
+impl WriteHandle {
+    pub async fn wait_commit(mut self) -> LabResult<(LogIdOf<Config>, CompleteHandle)> {
+        let commit_rx = self
+            .commit_rx
+            .take()
+            .ok_or_else(|| LabError::other("write handle commit receiver is missing"))?;
+        let complete_rx = self
+            .complete_rx
+            .take()
+            .ok_or_else(|| LabError::other("write handle complete receiver is missing"))?;
+        let log_id = commit_rx.await.map_err(|e| {
+            LabError::other(format!("write did not commit; commit channel closed: {e}"))
+        })?;
+        Ok((log_id, CompleteHandle { rx: complete_rx }))
+    }
+
+    pub async fn wait_complete(mut self) -> LabResult<LabResponse> {
+        let complete_rx = self
+            .complete_rx
+            .take()
+            .ok_or_else(|| LabError::other("write handle complete receiver is missing"))?;
+        CompleteHandle { rx: complete_rx }.wait().await
+    }
+}
+
+pub struct CompleteHandle {
+    rx: OneshotReceiverOf<Config, ClientWriteResult<Config>>,
+}
+
+impl CompleteHandle {
+    pub async fn wait(self) -> LabResult<LabResponse> {
+        let result = self.rx.await.map_err(|e| {
+            LabError::other(format!(
+                "write completion channel closed without result: {e}"
+            ))
+        })?;
+        Ok(result?.data)
+    }
 }
 
 impl<LS, SM> RaftNode<LS, SM>
@@ -219,6 +272,21 @@ where
     pub async fn client_write(&self, command: LabCommand) -> LabResult<LabResponse> {
         let response = self.raft.client_write(command).await?;
         Ok(response.data)
+    }
+
+    /// Submit one replicated command without waiting for commit or apply.
+    ///
+    /// The write is admitted or rejected by RaftCore asynchronously; use
+    /// [`WriteHandle::wait_commit`] to observe quorum commit and
+    /// [`CompleteHandle::wait`] to observe the applied result.
+    pub async fn submit_write(&self, command: LabCommand) -> LabResult<WriteHandle> {
+        let (responder, commit_rx, complete_rx) =
+            ProgressResponder::<Config, ClientWriteResult<Config>>::new();
+        self.raft.write(command).responder(responder).await?;
+        Ok(WriteHandle {
+            commit_rx: Some(commit_rx),
+            complete_rx: Some(complete_rx),
+        })
     }
 
     pub fn metrics(&self) -> RaftMetrics<Config> {
