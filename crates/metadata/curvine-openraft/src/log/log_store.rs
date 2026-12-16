@@ -54,7 +54,7 @@ pub trait LogStore: RaftLogReader<Config> + RaftLogStorage<Config> + Clone {
             if !removed.is_empty() {
                 let _ = spawn_blocking(move || {
                     for snapshot in removed {
-                        if let Err(e) = FileUtils::delete_path(&snapshot.data_dir(), true) {
+                        if let Err(e) = FileUtils::delete_path(snapshot.data_dir(), true) {
                             warn!(
                                 "failed to remove retired snapshot checkpoint {}: {}",
                                 snapshot.data_dir(),

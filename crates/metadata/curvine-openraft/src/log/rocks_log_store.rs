@@ -302,7 +302,11 @@ impl RocksLogStore {
         last_purged: Option<LogId>,
     ) -> LabResult<()> {
         if let Some(log_id) = &last_log_id {
-            if let Some(stored_last) = last_log.as_ref().filter(|last| log_id.index > last.index) {
+            // The tail is the stored last log, or the purge floor while the log is
+            // empty; `get_log_state` reports the same value, so validating against
+            // `last_log` alone would let a truncate fabricate a tail with no entry.
+            let tail = last_log.or(last_purged);
+            if let Some(stored_last) = tail.as_ref().filter(|last| log_id.index > last.index) {
                 return err_ext!(LabError::invalid(format!(
                     "truncate is beyond the stored tail: index {} > {}",
                     log_id.index, stored_last.index
@@ -1131,6 +1135,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncate_above_the_purge_floor_errors() {
+        let mut store = open("truncate-above-floor", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store.purge(log_id(10)).await.unwrap();
+        store.truncate_after(None).await.unwrap();
+
+        // An empty log reports the purge floor as its tail, so a target above it
+        // would fabricate a tail with no entry behind it.
+        assert!(store.truncate_after(Some(log_id(12))).await.is_err());
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
+    }
+
+    #[tokio::test]
     async fn truncate_beyond_tail_errors() {
         let mut store = open("truncate-beyond", true);
         store
@@ -1293,6 +1316,25 @@ mod tests {
         let err = store.try_get_log_entries(2..=4).await.unwrap_err();
         assert!(
             err.to_string().contains("log gap"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_reports_a_key_and_entry_index_mismatch() {
+        let mut store = open("key-mismatch", true);
+        store
+            .db
+            .put_cf(
+                RocksLogStore::LOGS_CF,
+                RocksLogStore::log_key(3),
+                blank_entry(5).encode().unwrap(),
+            )
+            .unwrap();
+
+        let err = store.try_get_log_entries(3..=5).await.unwrap_err();
+        assert!(
+            err.to_string().contains("carries index 5"),
             "unexpected error: {err}"
         );
     }
