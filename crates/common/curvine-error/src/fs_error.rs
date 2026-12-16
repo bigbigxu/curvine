@@ -77,6 +77,7 @@ pub enum ErrorKind {
     Encode = 38,
     Decode = 39,
     CrossDevice = 40,
+    OpenRaft = 41,
 
     #[num_enum(default)]
     Common = 10000,
@@ -95,6 +96,10 @@ pub enum FsError {
     // raft internal error
     #[error("{0}")]
     Raft(ErrorImpl<StringError>),
+
+    // openraft internal error
+    #[error("{0}")]
+    OpenRaft(ErrorImpl<StringError>),
 
     // tokio task timeout
     #[error("{0}")]
@@ -479,6 +484,7 @@ impl FsError {
             FsError::IO(_) => ErrorKind::IO,
             FsError::NotLeaderMaster(_) => ErrorKind::NotLeaderMaster,
             FsError::Raft(_) => ErrorKind::Raft,
+            FsError::OpenRaft(_) => ErrorKind::OpenRaft,
             FsError::Timeout(_) => ErrorKind::Timeout,
             FsError::PBDecode(_) => ErrorKind::PBDecode,
             FsError::PBEncode(_) => ErrorKind::PBEncode,
@@ -631,6 +637,7 @@ impl ErrorExt for FsError {
             FsError::IO(e) => FsError::IO(e.ctx(ctx)),
             FsError::NotLeaderMaster(e) => FsError::NotLeaderMaster(e.ctx(ctx)),
             FsError::Raft(e) => FsError::Raft(e.ctx(ctx)),
+            FsError::OpenRaft(e) => FsError::OpenRaft(e.ctx(ctx)),
             FsError::Timeout(e) => FsError::Timeout(e.ctx(ctx)),
             FsError::PBDecode(e) => FsError::PBDecode(e.ctx(ctx)),
             FsError::PBEncode(e) => FsError::PBEncode(e.ctx(ctx)),
@@ -677,6 +684,7 @@ impl ErrorExt for FsError {
             FsError::IO(e) => e.encode(ErrorKind::IO),
             FsError::NotLeaderMaster(e) => e.encode(ErrorKind::NotLeaderMaster),
             FsError::Raft(e) => e.encode(ErrorKind::Raft),
+            FsError::OpenRaft(e) => e.encode(ErrorKind::OpenRaft),
             FsError::Timeout(e) => e.encode(ErrorKind::Timeout),
             FsError::PBDecode(e) => e.encode(ErrorKind::PBDecode),
             FsError::PBEncode(e) => e.encode(ErrorKind::PBEncode),
@@ -726,6 +734,7 @@ impl ErrorExt for FsError {
             ErrorKind::IO => FsError::IO(de.into_io()),
             ErrorKind::NotLeaderMaster => FsError::NotLeaderMaster(de.into_string()),
             ErrorKind::Raft => FsError::Raft(de.into_string()),
+            ErrorKind::OpenRaft => FsError::OpenRaft(de.into_string()),
             ErrorKind::Timeout => FsError::IO(de.into_io()),
             ErrorKind::PBDecode => FsError::IO(de.into_io()),
             ErrorKind::PBEncode => FsError::IO(de.into_io()),
@@ -955,5 +964,18 @@ mod tests {
         let decoded = FsError::decode(bytes);
         assert!(matches!(decoded, FsError::Decode(_)));
         assert!(decoded.to_string().contains("decode failed"));
+    }
+
+    #[test]
+    pub fn openraft_error_round_trip_test() {
+        assert_eq!(ErrorKind::OpenRaft as i32, 41);
+
+        let error = FsError::OpenRaft(ErrorImpl::with_source("openraft write failed".into()));
+        assert!(matches!(error.kind(), ErrorKind::OpenRaft));
+        let bytes = error.encode();
+        let decoded = FsError::decode(bytes);
+        assert!(matches!(decoded.kind(), ErrorKind::OpenRaft));
+        assert!(matches!(decoded, FsError::OpenRaft(_)));
+        assert!(decoded.to_string().contains("openraft write failed"));
     }
 }

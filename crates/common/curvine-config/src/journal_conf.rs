@@ -54,7 +54,8 @@ pub struct JournalConf {
     // carries the file's whole `blocks` vector, so 1000 ops of a big file can
     // encode to 200+ MB and blow past the 64 MiB frame limit on the receiving
     // end. When the accumulated encoded size reaches this ceiling the sender
-    // flushes early. 0 disables the byte budget.
+    // flushes early. 0 disables the byte budget on raft-rs; the openraft
+    // sender requires a non-zero ceiling and rejects 0 at startup.
     pub writer_flush_batch_bytes: u64,
 
     // Fold consecutive same-inode `AddBlock` ops into one journal record in

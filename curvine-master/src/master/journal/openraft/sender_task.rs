@@ -13,52 +13,63 @@
 // limitations under the License.
 
 use std::sync::mpsc::TryRecvError;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use curvine_config::JournalConf;
 use curvine_error::{FsError, FsResult};
 use curvine_openraft::log::RocksLogStore;
 use curvine_openraft::state_machine::StateMachine;
-use curvine_openraft::{LabCommand, LabRaft, LabResponse};
-use curvine_runtime::common::Utils;
+use curvine_openraft::{LabCommand, LabError, LabRaft, LabResponse};
+use curvine_runtime::common::{TimeSpent, Utils};
 use curvine_runtime::sync::channel::BlockingReceiver;
 use tokio::runtime::Handle;
 
 use crate::master::journal::{JournalBatch, JournalEntry};
+use crate::master::{Master, MasterMetrics};
 
 pub struct SenderTask<SM: StateMachine<RocksLogStore>> {
     pub(crate) raft: LabRaft<SM>,
+    pub(crate) node_id: u64,
     pub(crate) batch: JournalBatch,
     pub(crate) flush_batch_bytes: u64,
     pub(crate) batch_bytes: u64,
     pub(crate) session: u64,
+    pub(crate) metrics: &'static MasterMetrics,
 }
 
 impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
-    pub fn new(raft: LabRaft<SM>, batch: JournalBatch, conf: &JournalConf) -> Self {
-        Self {
+    pub fn new(raft: LabRaft<SM>, node_id: u64, conf: &JournalConf) -> FsResult<Self> {
+        if conf.writer_flush_batch_bytes == 0 {
+            return Err(FsError::invalid_argument(
+                "journal.writer_flush_batch_bytes must be greater than zero for openraft",
+            ));
+        }
+
+        Ok(Self {
             raft,
-            batch,
+            node_id,
+            batch: JournalBatch::new(0),
             flush_batch_bytes: conf.writer_flush_batch_bytes,
             batch_bytes: 0,
             session: Utils::unique_id().max(1),
-        }
+            metrics: Master::get_metrics()?,
+        })
     }
 
-    pub fn spawn(self, receiver: BlockingReceiver<JournalEntry>) -> FsResult<()> {
+    pub fn spawn(self, receiver: BlockingReceiver<JournalEntry>) -> FsResult<JoinHandle<()>> {
         let runtime = Handle::try_current().map_err(|e| {
             FsError::common(format!(
                 "openraft journal sender requires a tokio runtime: {e}"
             ))
         })?;
         let name = "openraft-journal-writer".to_string();
-        thread::Builder::new().name(name.clone()).spawn(move || {
+        let handle = thread::Builder::new().name(name.clone()).spawn(move || {
             if let Err(e) = Self::loop0(receiver, runtime, self) {
                 log::error!("thread {} stop: {:?}; aborting master", name, e);
                 std::process::abort();
             }
         })?;
-        Ok(())
+        Ok(handle)
     }
 
     fn loop0(
@@ -105,6 +116,7 @@ impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
         self.batch.session_id = self.session;
         self.batch.push(entry);
         self.batch_bytes = self.batch_bytes.saturating_add(size);
+        self.metrics.journal_queue_len.dec();
 
         if force {
             self.flush(runtime)?;
@@ -117,17 +129,37 @@ impl<SM: StateMachine<RocksLogStore>> SenderTask<SM> {
             return Ok(());
         }
 
+        let spend = TimeSpent::new();
+        let entries = self.batch.len() as i64;
+        let _ = entries;
+
+        crate::fault_point! {
+            sync,
+            name: "master.journal.before_flush",
+            description: "Before a queued journal batch is proposed to openraft",
+            context: {"node" => self.node_id as i64, "entries" => entries},
+        }
         let command = LabCommand::new(self.batch.encode()?);
         let response = runtime
             .block_on(self.raft.client_write(command))
-            .map_err(|e| FsError::common(format!("openraft journal write failed: {e}")))?;
+            .map_err(|e| FsError::from(LabError::from(e)))?;
+        crate::fault_point! {
+            sync,
+            name: "master.journal.after_flush",
+            description: "After a queued journal batch was proposed to openraft",
+            context: {"node" => self.node_id as i64, "entries" => entries},
+        }
         if response.data != LabResponse::Applied {
-            return Err(FsError::common(format!(
+            return Err(FsError::from(LabError::other(format!(
                 "openraft journal write rejected: {:?}",
                 response.data
-            )));
+            ))));
         }
 
+        self.metrics.journal_flush_count.inc();
+        self.metrics
+            .journal_flush_time
+            .inc_by(spend.used_us() as i64);
         self.batch_bytes = 0;
         self.batch.next();
         Ok(())

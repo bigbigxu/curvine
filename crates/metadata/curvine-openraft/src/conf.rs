@@ -40,6 +40,12 @@ impl JournalConfExt for JournalConf {
     }
 
     fn openraft_config(&self) -> LabResult<RaftConfig> {
+        if self.writer_flush_batch_bytes == 0 {
+            return err_ext!(LabError::invalid(
+                "journal.writer_flush_batch_bytes must be greater than zero for openraft"
+            ));
+        }
+
         fn snapshot_policy(entries: u64) -> SnapshotPolicy {
             match entries {
                 0 => SnapshotPolicy::Never,
@@ -195,6 +201,15 @@ mod tests {
         let mut conf = JournalConf::default();
         conf.openraft_heartbeat_interval_ms = conf.openraft_election_timeout_min_ms;
 
+        assert!(conf.openraft_config().is_err());
+    }
+
+    #[test]
+    fn zero_writer_flush_batch_bytes_is_rejected() {
+        let conf = JournalConf {
+            writer_flush_batch_bytes: 0,
+            ..Default::default()
+        };
         assert!(conf.openraft_config().is_err());
     }
 

@@ -50,3 +50,11 @@ pub type LogId = LogIdOf<Config>;
 pub type Vote = VoteOf<Config>;
 
 pub type LabRaft<SM> = openraft_core::Raft<Config, SM>;
+
+impl From<LabError> for curvine_error::FsError {
+    fn from(value: LabError) -> Self {
+        Self::OpenRaft(curvine_core_error::ErrorImpl::with_source(
+            value.to_string().into(),
+        ))
+    }
+}

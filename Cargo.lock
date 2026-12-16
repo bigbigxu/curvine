@@ -2652,6 +2652,7 @@ dependencies = [
  "bytes",
  "curvine-config",
  "curvine-core-error",
+ "curvine-error",
  "curvine-io",
  "curvine-net",
  "curvine-rocksdb",
