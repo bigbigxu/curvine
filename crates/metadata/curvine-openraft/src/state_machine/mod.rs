@@ -18,6 +18,6 @@ pub use command::KvCommand;
 mod kv_state_machine;
 pub use kv_state_machine::{KVStateMachine, RocksSnapshotBuilder};
 
-mod state_machine;
+mod state_machine_trait;
 
-pub use state_machine::StateMachine;
+pub use state_machine_trait::StateMachine;
