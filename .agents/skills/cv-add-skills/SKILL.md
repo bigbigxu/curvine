@@ -152,6 +152,7 @@ ls -la .github/skills .cursor/skills .claude/skills
 | `cv-create-pr` | PR |
 | `cv-csi-test` | Testing |
 | `cv-handle-issue` | Issue |
+| `cv-openraft-test` | Testing — OpenRaft Raft full-scenario validation, fault injection and chaos |
 | `cv-review-report` | PR — local interactive review report |
 | `cv-submit-pr-review` | PR |
 | `cv-address-pr-review` | PR |

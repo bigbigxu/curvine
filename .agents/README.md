@@ -43,6 +43,7 @@ rm -rf .claude/skills && ln -sfn ../.agents/skills .claude/skills
 | `cv-tasks-breakdown` | Plan → small tasks + sub-issues |
 | `cv-create-issue` | File GitHub issue |
 | `cv-handle-issue` | Fix issue (plan first, then code) |
+| `cv-openraft-test` | Testing — OpenRaft Raft full-scenario validation, fault injection and chaos |
 | `cv-create-pr` | Create / update PR |
 | `cv-review-report` | Generate an interactive local PR review report |
 | `cv-submit-pr-review` | Review PR code: intent, tests-first, contracts, lifecycle, performance |
