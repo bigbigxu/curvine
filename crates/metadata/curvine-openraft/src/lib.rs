@@ -24,6 +24,7 @@ pub(crate) use curvine_fault::fault_point;
 pub use openraft_core;
 
 pub mod codec;
+pub mod log;
 
 mod lab_error;
 pub use lab_error::LabError;
