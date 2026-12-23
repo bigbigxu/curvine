@@ -75,6 +75,12 @@ Usage notes:
 </skill>
 
 <skill>
+<name>cv-openraft-test</name>
+<description>End-to-end test guide for Curvine OpenRaft Raft scenarios, covering three-node clusters, metadata reads/writes, snapshot download/install and pinning, log purge, leader/follower snapshot policies, restart catch-up, configuration boundaries, fault injection, and chaos testing. Use when validating Curvine OpenRaft journal changes, running three-node Raft tests, or troubleshooting snapshot/log/failover issues.</description>
+<location>project</location>
+</skill>
+
+<skill>
 <name>cv-review-report</name>
 <description>Generate a local, interactive HTML report explaining each file and diff hunk in a Curvine pull request review. Use when reviewing a PR or when asked to produce a human-readable PR review report.</description>
 <location>project</location>
