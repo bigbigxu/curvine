@@ -30,6 +30,8 @@ pub use self::journal_store::JournalStore;
 mod journal_system;
 pub use self::journal_system::JournalSystem;
 
+pub(crate) mod legacy_convert;
+
 mod sender_task;
 pub use self::sender_task::SenderTask;
 
