@@ -15,12 +15,12 @@
 use curvine_config::{JournalBackend, JournalConf};
 
 #[test]
-fn journal_backend_defaults_to_raft_rs_and_parses_by_name() {
+fn journal_backend_defaults_to_openraft_and_parses_by_name() {
     let conf = JournalConf::default();
-    assert_eq!(conf.backend, JournalBackend::RaftRs);
+    assert_eq!(conf.backend, JournalBackend::OpenRaft);
 
     let conf: JournalConf = toml::from_str("").unwrap();
-    assert_eq!(conf.backend, JournalBackend::RaftRs);
+    assert_eq!(conf.backend, JournalBackend::OpenRaft);
 
     let conf: JournalConf = toml::from_str(r#"backend = "openraft""#).unwrap();
     assert_eq!(conf.backend, JournalBackend::OpenRaft);

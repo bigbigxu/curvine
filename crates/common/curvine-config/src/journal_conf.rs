@@ -25,9 +25,9 @@ use std::vec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JournalBackend {
-    #[default]
     #[serde(rename = "raft-rs", alias = "raft_rs")]
     RaftRs,
+    #[default]
     #[serde(rename = "openraft", alias = "open_raft")]
     OpenRaft,
 }
@@ -622,7 +622,7 @@ impl Default for JournalConf {
         let rocksdb = Self::rocksdb_default().set_dir(journal_dir.as_str());
         Self {
             enable: true,
-            backend: JournalBackend::RaftRs,
+            backend: JournalBackend::OpenRaft,
             group_name: "raft-group".to_string(),
             hostname: ClusterConf::DEFAULT_HOSTNAME.to_string(),
             rpc_port: ClusterConf::DEFAULT_RAFT_PORT,
