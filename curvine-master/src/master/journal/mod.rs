@@ -28,7 +28,7 @@ mod journal_store;
 pub use self::journal_store::JournalStore;
 
 mod journal_system;
-pub use self::journal_system::JournalSystem;
+pub use self::journal_system::{JournalShutdown, JournalSystem};
 
 pub(crate) mod legacy_convert;
 
