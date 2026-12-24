@@ -60,22 +60,30 @@ impl MetricsRecorder for JournalRecorder {
         self.metrics.journal_term.set(term as i64);
     }
 
-    fn set_last_log_index(&self, _index: u64) {}
+    fn set_last_log_index(&self, index: u64) {
+        self.metrics.journal_last_log_index.set(index as i64);
+    }
 
     fn set_committed_index(&self, index: u64) {
         self.metrics.journal_committed.set(index as i64);
     }
 
+    // `journal_applied` is maintained by the shared JournalApplier.
     fn set_applied_index(&self, _index: u64) {}
 
-    fn set_snapshot_index(&self, _index: u64) {}
+    fn set_snapshot_index(&self, index: u64) {
+        self.metrics.journal_snapshot_index.set(index as i64);
+    }
 
-    fn set_purged_index(&self, _index: u64) {}
+    fn set_purged_index(&self, index: u64) {
+        self.metrics.journal_purged_index.set(index as i64);
+    }
 
     fn set_server_state(&self, state: u8) {
         // States: 0=Learner, 1=Follower, 2=Candidate, 3=Leader, 4=Shutdown.
         // openraft forwards this on every metrics update, so the UFS writer
         // role tracks leadership without a separate observer task.
+        self.metrics.journal_server_state.set(state as i64);
         self.ufs_loader.set_leader(state == 3);
 
         // Leader-first writes the metadata store before the entry commits, so a
@@ -117,9 +125,13 @@ impl MetricsRecorder for JournalRecorder {
         }
     }
 
-    fn increment_vote(&self) {}
+    fn increment_vote(&self) {
+        self.metrics.journal_vote_total.inc();
+    }
 
     fn increment_heartbeat(&self) {}
 
-    fn increment_append(&self) {}
+    fn increment_append(&self) {
+        self.metrics.journal_append_total.inc();
+    }
 }

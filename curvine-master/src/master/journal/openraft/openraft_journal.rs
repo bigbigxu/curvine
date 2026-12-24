@@ -1,4 +1,5 @@
 use super::journal_recorder::JournalRecorder;
+use super::openraft_metrics::OpenRaftMetrics;
 use crate::common::UfsFactory;
 use crate::master::journal::openraft::{JournalStateMachine, SenderTask as OpenRaftSenderTask};
 use crate::master::journal::ufs_loader::master_transfer_client;
@@ -92,6 +93,9 @@ impl OpenRaftJournal {
             }) {
                 Ok(data) => data,
                 Err(e) => {
+                    if let Ok(metrics) = Master::get_metrics() {
+                        metrics.journal_snapshot_install_failures_total.inc();
+                    }
                     warn!(
                         "stored snapshot {} from node {} is unavailable: {}; clearing local journal state so raft can recover from the current leader snapshot",
                         dir, source, e
@@ -322,13 +326,16 @@ impl OpenRaftJournal {
             master_transfer_client(conf, rt.clone())?,
             fs_dir.clone(),
             &journal_conf,
-            JournalStore::OpenRaft(node.log_storage().clone()),
+            JournalStore::OpenRaft(
+                node.log_storage().clone(),
+                OpenRaftMetrics::new(node.metrics_watch()),
+            ),
             journal_writer,
             applier,
         )?;
 
-        let recorder =
-            JournalRecorder::new(monitor.clone(), ufs_loader.clone(), Master::get_metrics()?);
+        let metrics = Master::get_metrics()?;
+        let recorder = JournalRecorder::new(monitor.clone(), ufs_loader.clone(), metrics);
         rt.block_on(node.set_metrics_recorder(Arc::new(recorder)))?;
 
         let sender_task = OpenRaftSenderTask::new(
@@ -361,6 +368,10 @@ impl OpenRaftJournal {
 
     pub(crate) fn log_storage(&self) -> RocksLogStorage {
         self.node.log_storage().clone()
+    }
+
+    pub(crate) fn metrics_handle(&self) -> OpenRaftMetrics {
+        OpenRaftMetrics::new(self.node.metrics_watch())
     }
 
     pub(crate) fn state_listener(&self) -> RoleStateListener {

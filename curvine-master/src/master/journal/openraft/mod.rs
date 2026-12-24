@@ -23,5 +23,7 @@ pub(crate) use self::snapshot_policy::SnapshotPolicy;
 
 mod journal_recorder;
 mod openraft_journal;
+mod openraft_metrics;
 
 pub use self::openraft_journal::{OpenRaftJournal, OpenRaftShutdown};
+pub use self::openraft_metrics::OpenRaftMetrics;

@@ -198,6 +198,19 @@ pub struct MasterMetrics {
     pub(crate) journal_term: Gauge,
     pub(crate) journal_applied: Gauge,
     pub(crate) journal_ufs_applied: Gauge,
+    pub(crate) journal_last_log_index: Gauge,
+    pub(crate) journal_snapshot_index: Gauge,
+    pub(crate) journal_purged_index: Gauge,
+    pub(crate) journal_server_state: Gauge,
+    pub(crate) journal_cluster_committed: Gauge,
+    pub(crate) journal_quorum_acked_age_ms: Gauge,
+    pub(crate) journal_leader_contact_age_ms: Gauge,
+    pub(crate) journal_replication_match_index: GaugeVec,
+    pub(crate) journal_replication_last_ack_age_ms: GaugeVec,
+    pub(crate) journal_vote_total: Counter,
+    pub(crate) journal_append_total: Counter,
+    pub(crate) journal_snapshot_report_failures_total: Counter,
+    pub(crate) journal_snapshot_install_failures_total: Counter,
 
     pub(crate) journal_ufs: GaugeVec,
 
@@ -381,6 +394,60 @@ impl MasterMetrics {
             journal_ufs_applied: m::new_gauge(
                 "journal_ufs_applied",
                 "Last UFS-applied index of the journal state machine",
+            )?,
+            journal_last_log_index: m::new_gauge(
+                "journal_last_log_index",
+                "Last log index appended to the journal log",
+            )?,
+            journal_snapshot_index: m::new_gauge(
+                "journal_snapshot_index",
+                "Last log index covered by the journal snapshot",
+            )?,
+            journal_purged_index: m::new_gauge(
+                "journal_purged_index",
+                "Last log index purged from the journal log storage",
+            )?,
+            journal_server_state: m::new_gauge(
+                "journal_server_state",
+                "Current Raft server state of the journal (0=learner, 1=follower, 2=candidate, 3=leader, 4=shutdown)",
+            )?,
+            journal_cluster_committed: m::new_gauge(
+                "journal_cluster_committed",
+                "Log index last reported committed by a quorum of the cluster (-1 when unknown)",
+            )?,
+            journal_quorum_acked_age_ms: m::new_gauge(
+                "journal_quorum_acked_age_ms",
+                "Elapsed milliseconds since the journal leader was last acknowledged by a quorum (0 when the leader alone forms a quorum, -1 when unknown or not leader)",
+            )?,
+            journal_leader_contact_age_ms: m::new_gauge(
+                "journal_leader_contact_age_ms",
+                "Elapsed milliseconds since the journal follower last accepted leader contact (-1 when unknown or not follower)",
+            )?,
+            journal_replication_match_index: m::new_gauge_vec(
+                "journal_replication_match_index",
+                "Last log index matched by each peer from the journal leader's replication state (0 when unknown)",
+                &["peer"],
+            )?,
+            journal_replication_last_ack_age_ms: m::new_gauge_vec(
+                "journal_replication_last_ack_age_ms",
+                "Elapsed milliseconds since each peer last acknowledged heartbeat or replication to the journal leader (-1 when not yet acknowledged)",
+                &["peer"],
+            )?,
+            journal_vote_total: m::new_counter(
+                "journal_vote_total",
+                "Total Raft vote requests handled by the journal",
+            )?,
+            journal_append_total: m::new_counter(
+                "journal_append_total",
+                "Total Raft AppendEntries requests handled by the journal",
+            )?,
+            journal_snapshot_report_failures_total: m::new_counter(
+                "journal_snapshot_report_failures_total",
+                "Total failed attempts to report a journal snapshot to the leader",
+            )?,
+            journal_snapshot_install_failures_total: m::new_counter(
+                "journal_snapshot_install_failures_total",
+                "Total failed attempts to fetch or install a journal snapshot",
             )?,
             journal_ufs: m::new_gauge_vec(
                 "journal_ufs",
@@ -663,6 +730,7 @@ impl MasterMetrics {
         if let Some(journal_store) = journal_store {
             let journal_metrics = journal_store.get_rocksdb_metrics()?;
             Self::refresh_rocksdb_metrics(&self.rocksdb_metrics, "journal_", journal_metrics);
+            journal_store.refresh_metrics(self);
         }
 
         self.worker_num

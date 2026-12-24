@@ -550,7 +550,9 @@ impl JournalSystem {
         match &self.backend {
             Backend::RaftRs(Some(journal)) => JournalStore::RaftRs(journal.log_store().clone()),
             Backend::RaftRs(None) => panic!("the raft-rs journal backend has already been started"),
-            Backend::OpenRaft(journal) => JournalStore::OpenRaft(journal.log_storage()),
+            Backend::OpenRaft(journal) => {
+                JournalStore::OpenRaft(journal.log_storage(), journal.metrics_handle())
+            }
         }
     }
 

@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::master::journal::openraft::SnapshotPolicy;
 use crate::master::journal::{JournalApplier, JournalBatch, JournalEntry};
-use crate::master::MasterMonitor;
+use crate::master::{Master, MasterMetrics, MasterMonitor};
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_error::FsResult;
@@ -268,6 +268,7 @@ pub struct JournalStateMachine {
     raft: RaftSlot,
     monitor: MasterMonitor,
     client_factory: RaftClientFactory,
+    metrics: &'static MasterMetrics,
 }
 
 impl JournalStateMachine {
@@ -299,6 +300,7 @@ impl JournalStateMachine {
             raft: Arc::new(OnceLock::new()),
             monitor,
             client_factory,
+            metrics: Master::get_metrics()?,
         })
     }
 
@@ -403,6 +405,7 @@ impl JournalStateMachine {
         let index = stored.index();
         let node_id = self.core.node_id;
         let Some(node) = self.raft.get().and_then(|weak| weak.upgrade()) else {
+            self.metrics.journal_snapshot_report_failures_total.inc();
             warn!(
                 "journal raft slot is not set, dropping snapshot report for {}",
                 dir
@@ -413,6 +416,7 @@ impl JournalStateMachine {
             return true;
         }
         let Some(leader_id) = node.raft().current_leader().await else {
+            self.metrics.journal_snapshot_report_failures_total.inc();
             warn!(
                 "skip reporting snapshot {} at index {}: no leader is known",
                 dir, index
@@ -440,6 +444,7 @@ impl JournalStateMachine {
                 true
             }
             Err(e) => {
+                self.metrics.journal_snapshot_report_failures_total.inc();
                 warn!(
                     "report snapshot {} at index {} to leader {} failed: {}",
                     dir, index, leader_id, e
@@ -791,9 +796,13 @@ impl RaftStateMachine<Config> for JournalStateMachine {
         meta: &SnapshotMetaOf<Config>,
         snapshot: SnapshotData,
     ) -> IoResult<()> {
-        self.apply_snapshot(meta, snapshot)
-            .await
-            .map_err(io::Error::other)
+        match self.apply_snapshot(meta, snapshot).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.metrics.journal_snapshot_install_failures_total.inc();
+                Err(io::Error::other(e))
+            }
+        }
     }
 
     async fn get_current_snapshot(&mut self) -> IoResult<Option<SnapshotOf<Config, SnapshotData>>> {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::master::journal::openraft::OpenRaftMetrics;
+use crate::master::MasterMetrics;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_openraft::log::RocksLogStorage as OpenRaftLogStorage;
 use curvine_openraft::openraft_core::entry::{EntryPayload, RaftEntry};
@@ -24,14 +26,20 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub enum JournalStore {
     RaftRs(RaftRsLogStorage),
-    OpenRaft(OpenRaftLogStorage),
+    OpenRaft(OpenRaftLogStorage, OpenRaftMetrics),
 }
 
 impl JournalStore {
     pub fn get_rocksdb_metrics(&self) -> CommonResult<HashMap<String, u64>> {
         match self {
             JournalStore::RaftRs(store) => store.get_rocksdb_metrics(),
-            JournalStore::OpenRaft(store) => store.get_rocksdb_metrics(),
+            JournalStore::OpenRaft(store, _) => store.get_rocksdb_metrics(),
+        }
+    }
+
+    pub(crate) fn refresh_metrics(&self, metrics: &MasterMetrics) {
+        if let JournalStore::OpenRaft(_, journal_metrics) = self {
+            journal_metrics.refresh(metrics);
         }
     }
 
@@ -44,7 +52,7 @@ impl JournalStore {
                 Ok(mut entries) => Ok(entries.pop().filter(|entry| entry.index == index)),
                 Err(e) => err_box!("cannot scan journal entry {}: {}", index, e),
             },
-            JournalStore::OpenRaft(store) => match store.entry_at_retained(index).await {
+            JournalStore::OpenRaft(store, _) => match store.entry_at_retained(index).await {
                 Ok(entry) => Ok(entry.map(to_raft_entry)),
                 Err(e) => err_box!("cannot read journal entry {}: {}", index, e),
             },
