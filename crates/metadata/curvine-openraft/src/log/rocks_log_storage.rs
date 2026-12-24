@@ -677,37 +677,6 @@ impl RaftLogStorage<Config> for RocksLogStorage {
 }
 
 impl RocksLogStorage {
-    /// Discard logs, snapshot and watermarks when the stored snapshot source
-    /// is gone. The vote is kept so recovery does not forget an earlier vote;
-    /// raft rebuilds the state machine from a current snapshot on the leader.
-    pub async fn reset_for_snapshot_recovery(&mut self) -> LabResult<()> {
-        let db = self.db.clone();
-        let state = self.state.clone();
-        spawn_blocking(move || -> LabResult<()> {
-            let mut batch = WriteBatch::new(&db);
-            batch.delete_range_cf(Self::LOGS_CF, Self::log_key(0), Self::log_key(u64::MAX))?;
-            for key in [
-                Self::COMMITTED_KEY,
-                Self::LAST_PURGED_KEY,
-                Self::LAST_LOG_KEY,
-                Self::SNAPSHOT_KEY,
-                Self::PHYSICAL_PURGED_KEY,
-            ] {
-                batch.delete_cf(Self::META_CF, key)?;
-            }
-            batch.commit_and_flush_wal(true)?;
-
-            let mut state = state.write();
-            state.committed = None;
-            state.last_purged = None;
-            state.last_log = None;
-            state.physical_purged = 0;
-            Ok(())
-        })
-        .await
-        .map_err(LabError::other)?
-    }
-
     /// Read one entry straight from disk, including entries openraft has
     /// logically purged but purge retained for UFS replay.
     pub async fn entry_at_retained(&self, index: u64) -> LabResult<Option<Entry>> {
@@ -906,44 +875,6 @@ mod tests {
         assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
 
         assert!(store.try_get_log_entries(1..=10).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn reset_for_snapshot_recovery_keeps_vote_and_discards_local_state() {
-        let dir = Utils::test_sub_dir(format!("openraft-log-reset-snapshot-{}", Utils::rand_id()));
-
-        {
-            let mut store = RocksLogStorage::new(DBConf::new(dir.as_str()), true).unwrap();
-            store
-                .append(blank_entries(1..=5), IOFlushed::noop())
-                .await
-                .unwrap();
-            store.save_committed(Some(log_id(5))).await.unwrap();
-            store.save_vote(&Vote::new(2, 1)).await.unwrap();
-            store.save_snapshot(stored_snapshot(5)).await.unwrap();
-
-            store.reset_for_snapshot_recovery().await.unwrap();
-
-            let state = store.get_log_state().await.unwrap();
-            assert_eq!(state.last_log_id, None);
-            assert_eq!(state.last_purged_log_id, None);
-            assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
-            assert!(store.read_snapshot().await.unwrap().is_none());
-            assert!(store.read_committed().await.unwrap().is_none());
-            assert_eq!(store.read_vote().await.unwrap(), Some(Vote::new(2, 1)));
-        }
-
-        let mut reopened = RocksLogStorage::new(DBConf::new(dir.as_str()), false).unwrap();
-        let state = reopened.get_log_state().await.unwrap();
-        assert_eq!(state.last_log_id, None);
-        assert_eq!(state.last_purged_log_id, None);
-        assert!(reopened.read_snapshot().await.unwrap().is_none());
-        assert_eq!(reopened.read_vote().await.unwrap(), Some(Vote::new(2, 1)));
-
-        reopened
-            .append(blank_entries(1..=1), IOFlushed::noop())
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

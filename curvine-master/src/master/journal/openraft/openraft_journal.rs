@@ -10,6 +10,7 @@ use crate::master::journal::{
 use crate::master::{Master, MountManager, SyncFsDir};
 use crate::MasterMonitor;
 use curvine_config::{ClusterConf, JournalConf};
+use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_openraft::log::{LogStorage, RocksLogStorage};
 use curvine_openraft::openraft_core::entry::EntryPayload;
@@ -96,12 +97,13 @@ impl OpenRaftJournal {
                     if let Ok(metrics) = Master::get_metrics() {
                         metrics.journal_snapshot_install_failures_total.inc();
                     }
-                    warn!(
-                        "stored snapshot {} from node {} is unavailable: {}; clearing local journal state so raft can recover from the current leader snapshot",
-                        dir, source, e
+                    return err_box!(
+                        "stored snapshot {} from node {} is unavailable: {}; \
+                         refusing to start without a usable snapshot",
+                        dir,
+                        source,
+                        e
                     );
-                    rt.block_on(log_storage.reset_for_snapshot_recovery())?;
-                    return Ok(false);
                 }
             }
         };
@@ -571,15 +573,22 @@ mod tests {
             .unwrap();
         std::fs::write(Path::new(&dir).join("CURRENT"), b"tampered").unwrap();
 
-        assert!(!claim(&conf, &rt, 1, &mut storage));
-        assert!(rt.block_on(storage.read_snapshot()).unwrap().is_none());
+        assert!(OpenRaftJournal::load_local_snapshot(
+            &rt,
+            1,
+            &conf,
+            &test_factory(&conf),
+            &mut storage
+        )
+        .is_err());
+        assert!(rt.block_on(storage.read_snapshot()).unwrap().is_some());
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn foreign_snapshot_outside_own_data_dir_is_downloaded() {
+    fn foreign_snapshot_download_failure_refuses_to_clear_local_state() {
         let (conf, root) = test_conf("other-master");
         // Readable on this host, but it belongs to another master.
         let dir = root.join("other-master/checkpoint/ck-1");
@@ -597,8 +606,15 @@ mod tests {
         rt.block_on(storage.save_snapshot(stored_snapshot(2, &dir, true)))
             .unwrap();
 
-        assert!(!claim(&conf, &rt, 1, &mut storage));
-        assert!(rt.block_on(storage.read_snapshot()).unwrap().is_none());
+        assert!(OpenRaftJournal::load_local_snapshot(
+            &rt,
+            1,
+            &conf,
+            &test_factory(&conf),
+            &mut storage
+        )
+        .is_err());
+        assert!(rt.block_on(storage.read_snapshot()).unwrap().is_some());
         assert!(Path::new(&dir).join("CURRENT").exists());
 
         drop(storage);
