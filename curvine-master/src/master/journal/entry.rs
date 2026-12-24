@@ -419,7 +419,7 @@ impl JournalEntry {
         }
     }
 
-    fn to_proto(&self) -> CommonResult<JournalEntryProto> {
+    pub(crate) fn to_proto(&self) -> CommonResult<JournalEntryProto> {
         use journal_entry_proto::Entry as PbEntry;
 
         let entry = match self {

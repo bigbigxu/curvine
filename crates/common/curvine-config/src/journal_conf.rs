@@ -248,6 +248,11 @@ pub struct JournalConf {
     // amortizes one WAL fsync over many ops. 0 is rejected at startup.
     pub openraft_writer_flush_batch_bytes: u64,
 
+    // Maximum journal batches submitted to raft whose acknowledgement has not
+    // completed yet. 1 serializes quorum batches so records coalesce; larger
+    // values allow pipelined batches.
+    pub openraft_writer_max_inflight_batches: usize,
+
     // Maximum log entries that merging may put into one storage write. It is
     // counted in entries, not bytes: one large record makes the merged write
     // large, so this stays below openraft's default instead of copying it.
@@ -683,6 +688,7 @@ impl Default for JournalConf {
             openraft_enable_leader_restore: false,
             openraft_max_payload_entries: 8,
             openraft_writer_flush_batch_bytes: 128 * 1024,
+            openraft_writer_max_inflight_batches: 1,
             openraft_max_append_entries: 1024,
             openraft_max_in_snapshot_log_to_keep: 1000,
             openraft_purge_batch_size: 1,
@@ -748,6 +754,7 @@ mod tests {
         assert_eq!(conf.openraft_election_timeout_max_ms, 30_000);
         assert_eq!(conf.openraft_max_payload_entries, 8);
         assert_eq!(conf.openraft_writer_flush_batch_bytes, 128 * 1024);
+        assert_eq!(conf.openraft_writer_max_inflight_batches, 1);
         assert_eq!(conf.openraft_heartbeat_min_interval_ms, 3_000);
         assert_eq!(conf.openraft_quorum_loss_probe_interval_ms, 0);
         assert_eq!(conf.openraft_state_machine_channel_size, 1024);

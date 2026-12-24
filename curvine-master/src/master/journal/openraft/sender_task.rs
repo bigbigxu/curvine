@@ -15,10 +15,10 @@
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::journal::openraft::JournalStateMachine;
-use crate::master::journal::{JournalBatch, JournalConfirm, JournalEntry, JournalRecord};
+use crate::master::journal::{JournalConfirm, JournalEntry, JournalRecord};
 use crate::master::{Master, MasterMetrics};
 use curvine_config::JournalConf;
 use curvine_core_error::err_box;
@@ -27,27 +27,76 @@ use curvine_openraft::openraft_core::impls::ProgressResponder;
 use curvine_openraft::openraft_core::raft::ClientWriteResult;
 use curvine_openraft::openraft_core::type_config::alias::{LogIdOf, OneshotReceiverOf};
 use curvine_openraft::{Config, JournalConfExt, LabCommand, LabError, LabRaft, LabResponse};
+use curvine_proto::{JournalBatchProto, JournalEntryProto};
 use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::channel::BlockingReceiver;
-use curvine_runtime::sync::AtomicBool;
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use curvine_runtime::sync::{AtomicBool, InflightLimiter, InflightPermit};
+use prost::Message;
+use tokio::sync::oneshot;
 
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_INFLIGHT_BATCHES: usize = 8;
+/// The record a sender accumulates before proposing it: the entries already
+/// encoded to protobuf, the sequence id of the frame they ship as, and their
+/// total encoded size. Holding the three together keeps `bytes` the single
+/// place the byte budget is maintained.
+struct PendingBatch {
+    seq_id: u64,
+    entries: Vec<JournalEntryProto>,
+    bytes: u64,
+}
+
+impl PendingBatch {
+    fn new() -> Self {
+        Self {
+            seq_id: 0,
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Append an already-encoded entry of `size` bytes.
+    fn push(&mut self, entry: JournalEntryProto, size: u64) {
+        self.bytes = self.bytes.saturating_add(size);
+        self.entries.push(entry);
+    }
+
+    /// Encode the accumulated entries as one `JournalBatchProto` frame and
+    /// advance to the next sequence id, leaving the batch empty.
+    fn encode_frame(&mut self, session: u64) -> Vec<u8> {
+        let frame = JournalBatchProto {
+            seq_id: self.seq_id,
+            batch: std::mem::take(&mut self.entries),
+            session_id: Some(session),
+        }
+        .encode_to_vec();
+        self.seq_id += 1;
+        self.bytes = 0;
+        frame
+    }
+}
 
 pub struct SenderTask {
     raft: LabRaft<JournalStateMachine>,
     rt: Arc<Runtime>,
-    batch: JournalBatch,
+    batch: PendingBatch,
     flush_batch_bytes: u64,
-    batch_bytes: u64,
+    flush_batch_size: u64,
+    flush_batch_duration: Duration,
+    last_flush: Instant,
     max_op_id: u64,
     session: u64,
     node_id: u64,
     confirm: Option<JournalConfirm>,
     metrics: &'static MasterMetrics,
-    inflight: Arc<Semaphore>,
+    inflight: Arc<InflightLimiter>,
     pending_result: Option<oneshot::Receiver<bool>>,
     stopped: Arc<AtomicBool>,
 }
@@ -63,6 +112,14 @@ impl SenderTask {
         if conf.openraft_writer_flush_batch_bytes == 0 {
             return err_box!("journal.openraft_writer_flush_batch_bytes must be greater than zero");
         }
+        if conf.writer_flush_batch_ms == 0 {
+            return err_box!("journal.writer_flush_batch_ms must be greater than zero");
+        }
+        if conf.openraft_writer_max_inflight_batches == 0 {
+            return err_box!(
+                "journal.openraft_writer_max_inflight_batches must be greater than zero"
+            );
+        }
         if session == 0 {
             return err_box!("journal writer session must be greater than zero");
         }
@@ -70,22 +127,20 @@ impl SenderTask {
         Ok(Self {
             raft,
             rt,
-            batch: JournalBatch::new(0),
+            batch: PendingBatch::new(),
             flush_batch_bytes: conf.openraft_writer_flush_batch_bytes,
-            batch_bytes: 0,
+            flush_batch_size: conf.writer_flush_batch_size,
+            flush_batch_duration: Duration::from_millis(conf.writer_flush_batch_ms),
+            last_flush: Instant::now(),
             max_op_id: 0,
             session,
             node_id: conf.node_id()?,
             confirm,
             metrics: Master::get_metrics()?,
-            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_BATCHES)),
+            inflight: InflightLimiter::new(conf.openraft_writer_max_inflight_batches),
             pending_result: None,
             stopped: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    pub fn stop(&self) {
-        self.stopped.set(true);
     }
 
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -104,57 +159,94 @@ impl SenderTask {
     }
 
     fn loop0(receiver: BlockingReceiver<JournalRecord>, mut task: Self) -> FsResult<()> {
-        loop {
+        'cycle: loop {
             if task.stopped.get() {
-                return task.process(None);
+                task.flush(None)?;
+                return Ok(());
             }
 
-            match receiver.try_recv() {
-                Ok(record) => task.process(Some(record))?,
+            let duration = task.flush_batch_duration;
+            let has_confirm = task.confirm.is_some();
+            let mut permit = task.inflight.acquire();
 
-                Err(TryRecvError::Empty) => {
-                    task.process(None)?;
-
-                    match receiver.recv_timeout(IDLE_POLL_INTERVAL) {
-                        Ok(record) => task.process(Some(record))?,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => return task.process(None),
-                    }
+            loop {
+                if task.stopped.get() {
+                    task.flush(None)?;
+                    return Ok(());
                 }
 
-                Err(TryRecvError::Disconnected) => return task.process(None),
+                let record = match receiver.try_recv() {
+                    Ok(record) => record,
+
+                    Err(TryRecvError::Disconnected) => {
+                        task.flush(Some(permit))?;
+                        return Ok(());
+                    }
+
+                    Err(TryRecvError::Empty) if !has_confirm => {
+                        if task.flush_due() {
+                            task.flush(Some(permit))?;
+                        }
+                        thread::sleep(duration);
+                        continue 'cycle;
+                    }
+
+                    Err(TryRecvError::Empty) if !task.batch.is_empty() => {
+                        task.flush(Some(permit))?;
+                        continue 'cycle;
+                    }
+
+                    Err(TryRecvError::Empty) => match receiver.recv_timeout(duration) {
+                        Ok(record) => record,
+                        Err(RecvTimeoutError::Timeout) => continue 'cycle,
+                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    },
+                };
+
+                let JournalRecord { entry, .. } = record;
+                let force = matches!(entry, JournalEntry::Snapshot(_));
+                let op_id = entry.op_id();
+                let proto = entry.to_proto()?;
+                let size = proto.encoded_len() as u64;
+                if task.needs_flush_before(force, size) {
+                    task.flush(Some(permit))?;
+                    permit = task.inflight.acquire();
+                }
+                task.push_record(op_id, proto, size);
+                if task.stopped.get() {
+                    task.flush(None)?;
+                    return Ok(());
+                }
+                if task.needs_flush_after(force) {
+                    task.flush(Some(permit))?;
+                    continue 'cycle;
+                }
             }
         }
     }
 
-    fn process(&mut self, record: Option<JournalRecord>) -> FsResult<()> {
-        let Some(JournalRecord { entry, .. }) = record else {
-            return self.flush();
-        };
-
-        let force = matches!(entry, JournalEntry::Snapshot(_));
-        if !self.batch.is_empty() && force {
-            self.flush()?;
-        }
-
-        let size = entry.encode_size()? as u64;
-        if !force && self.batch_bytes.saturating_add(size) > self.flush_batch_bytes {
-            self.flush()?;
-        }
-
-        self.max_op_id = self.max_op_id.max(entry.op_id());
-        self.batch.session_id = self.session;
-        self.batch.push(entry);
-        self.batch_bytes = self.batch_bytes.saturating_add(size);
-        self.metrics.journal_queue_len.dec();
-
-        if force {
-            self.flush()?;
-        }
-        Ok(())
+    fn needs_flush_before(&self, force: bool, size: u64) -> bool {
+        !self.batch.is_empty()
+            && (force || self.batch.bytes.saturating_add(size) > self.flush_batch_bytes)
     }
 
-    fn flush(&mut self) -> FsResult<()> {
+    fn flush_due(&self) -> bool {
+        !self.batch.is_empty()
+            && (self.batch.len() as u64 >= self.flush_batch_size
+                || self.last_flush.elapsed() >= self.flush_batch_duration)
+    }
+
+    fn needs_flush_after(&self, force: bool) -> bool {
+        force || self.flush_due()
+    }
+
+    fn push_record(&mut self, op_id: u64, proto: JournalEntryProto, size: u64) {
+        self.max_op_id = self.max_op_id.max(op_id);
+        self.batch.push(proto, size);
+        self.metrics.journal_queue_len.dec();
+    }
+
+    fn flush(&mut self, permit: Option<InflightPermit>) -> FsResult<()> {
         if self.batch.is_empty() {
             return Ok(());
         }
@@ -168,16 +260,14 @@ impl SenderTask {
         }
 
         let max_op_id = self.max_op_id;
-        let command = LabCommand::new(self.batch.encode()?);
+        let command = LabCommand::new(self.batch.encode_frame(self.session));
 
         let (responder, commit_rx, complete_rx) =
             ProgressResponder::<Config, ClientWriteResult<Config>>::new();
-        let (permit, spend) = self.submit(command, responder)?;
-
+        let spend = self.submit(command, responder)?;
         self.spawn_settle(max_op_id, entries, spend, permit, commit_rx, complete_rx);
 
-        self.batch_bytes = 0;
-        self.batch.next();
+        self.last_flush = Instant::now();
 
         Ok(())
     }
@@ -186,18 +276,12 @@ impl SenderTask {
         &self,
         command: LabCommand,
         responder: ProgressResponder<Config, ClientWriteResult<Config>>,
-    ) -> FsResult<(OwnedSemaphorePermit, TimeSpent)> {
+    ) -> FsResult<TimeSpent> {
         self.rt
             .block_on(async {
-                let permit = self
-                    .inflight
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| LabError::other("openraft journal inflight limiter closed"))?;
                 let spend = TimeSpent::new();
                 self.raft.write(command).responder(responder).await?;
-                Ok::<_, LabError>((permit, spend))
+                Ok::<_, LabError>(spend)
             })
             .map_err(FsError::from)
     }
@@ -207,7 +291,7 @@ impl SenderTask {
         max_op_id: u64,
         entries: usize,
         spend: TimeSpent,
-        permit: OwnedSemaphorePermit,
+        permit: Option<InflightPermit>,
         commit_rx: OneshotReceiverOf<Config, LogIdOf<Config>>,
         complete_rx: OneshotReceiverOf<Config, ClientWriteResult<Config>>,
     ) {

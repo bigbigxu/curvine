@@ -15,6 +15,9 @@
 mod condition;
 pub use self::condition::Condition;
 
+mod inflight_permit;
+pub use self::inflight_permit::{InflightLimiter, InflightPermit};
+
 mod count_down_latch;
 pub use self::count_down_latch::CountDownLatch;
 

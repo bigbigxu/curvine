@@ -167,10 +167,18 @@ impl RocksLogStorage {
 
     fn save_snapshot_to(
         db: &DBEngine,
+        state: &ArcRwLock<State>,
         snapshot: &StoredSnapshot,
     ) -> LabResult<Option<StoredSnapshot>> {
         let previous = Self::read_snapshot_from(db)?;
-        Self::save_from(db, Self::SNAPSHOT_KEY, snapshot)?;
+        let committed = state.read().committed;
+
+        let mut batch = WriteBatch::new(db);
+        batch.put_cf(Self::META_CF, Self::SNAPSHOT_KEY, snapshot.encode()?)?;
+        if let Some(committed) = committed {
+            batch.put_cf(Self::META_CF, Self::COMMITTED_KEY, committed.encode()?)?;
+        }
+        batch.commit_and_flush_wal(true)?;
         Ok(previous)
     }
 
@@ -532,15 +540,7 @@ impl RaftLogStorage<Config> for RocksLogStorage {
             return_error: |fault| async move { Err(io::Error::other(fault.message)) },
         }
 
-        let db = self.db.clone();
-        let state = self.state.clone();
-        spawn_blocking(move || -> LabResult<()> {
-            Self::save_from(&db, Self::COMMITTED_KEY, &committed)?;
-            state.write().committed = Some(committed);
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)??;
+        self.state.write().committed = Some(committed);
 
         crate::fault_point! {
             async,
@@ -745,7 +745,8 @@ impl LogStorage for RocksLogStorage {
         }
 
         let db = self.db.clone();
-        let previous = spawn_blocking(move || Self::save_snapshot_to(&db, &snapshot))
+        let state = self.state.clone();
+        let previous = spawn_blocking(move || Self::save_snapshot_to(&db, &state, &snapshot))
             .await
             .map_err(LabError::other)?;
 
@@ -946,7 +947,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_reloads_state_from_db() {
+    async fn restart_reloads_state_and_persists_committed_with_snapshot() {
         let dir = Utils::test_sub_dir(format!("openraft-log-restart-{}", Utils::rand_id()));
 
         {
@@ -967,14 +968,23 @@ mod tests {
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_log_id.map(|l| l.index), Some(5));
         assert_eq!(state.last_purged_log_id, None);
-        assert_eq!(
-            store.read_committed().await.unwrap().map(|l| l.index),
-            Some(5)
-        );
+        // Committed is memory-only until a snapshot persists it.
+        assert_eq!(store.read_committed().await.unwrap(), None);
         assert_eq!(store.read_vote().await.unwrap(), Some(Vote::new(1, 1)));
 
         let entries = store.try_get_log_entries(1..=5).await.unwrap();
         assert_eq!(indices(&entries), vec![1, 2, 3, 4, 5]);
+
+        store.save_committed(Some(log_id(5))).await.unwrap();
+        store.save_snapshot(stored_snapshot(3)).await.unwrap();
+        drop(store);
+
+        let mut reopened = RocksLogStorage::new(DBConf::new(dir.as_str()), false).unwrap();
+        assert_eq!(
+            reopened.read_committed().await.unwrap().map(|l| l.index),
+            Some(5),
+            "snapshot save must persist the latest in-memory committed hint"
+        );
     }
 
     #[tokio::test]
