@@ -207,6 +207,33 @@ impl FollowerReadinessMonitor {
         Self::observe_leader_contact_locked(&mut state, term, leader_id, leader_commit_index, now);
     }
 
+    /// Like [`Self::observe_raft_state_with_leader_contact`], but the leader
+    /// contact was observed `contact_age` ago, as when readiness is refreshed
+    /// on demand from a metrics snapshot.
+    pub fn observe_raft_state_with_leader_contact_age(
+        &self,
+        role: RoleState,
+        term: u64,
+        leader_id: u64,
+        commit_index: u64,
+        leader_commit_index: Option<u64>,
+        contact_age: Duration,
+    ) {
+        let now = Instant::now();
+        let contact_at = now.checked_sub(contact_age);
+        let mut state = self.lock();
+        Self::observe_raft_state_locked(&mut state, role, term, leader_id, commit_index, now);
+        if let Some(contact_at) = contact_at {
+            Self::observe_leader_contact_locked(
+                &mut state,
+                term,
+                leader_id,
+                leader_commit_index,
+                contact_at,
+            );
+        }
+    }
+
     fn observe_raft_state_locked(
         state: &mut FollowerReadinessState,
         role: RoleState,
@@ -413,6 +440,31 @@ mod tests {
         assert_eq!(
             snapshot.refusal_reason(Duration::from_secs(5), 0, Duration::from_millis(1)),
             None
+        );
+    }
+
+    #[test]
+    fn lazy_contact_observation_preserves_the_contact_age() {
+        let monitor = FollowerReadinessMonitor::default();
+        monitor.observe_applied(10);
+        monitor.set_replay_ready(true);
+        monitor.observe_raft_state(RoleState::Follower, 4, 8, 10);
+        monitor.observe_raft_state_with_leader_contact_age(
+            RoleState::Follower,
+            4,
+            8,
+            10,
+            Some(10),
+            Duration::from_secs(3),
+        );
+
+        let snapshot = monitor.snapshot();
+        assert!(snapshot
+            .leader_contact_age
+            .is_some_and(|age| age >= Duration::from_secs(3)));
+        assert_eq!(
+            snapshot.refusal_reason(Duration::from_secs(2), 0, Duration::from_secs(1)),
+            Some(FollowerReadRefusal::StaleLeaderContact)
         );
     }
 

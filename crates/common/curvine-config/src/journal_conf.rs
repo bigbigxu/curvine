@@ -208,12 +208,14 @@ pub struct JournalConf {
     // `full_snapshot` and chunking is driven by `snapshot_read_chunk_size`.
 
     // Randomized election timeout range. The minimum must stay strictly above
-    // the heartbeat interval.
+    // the follower-read contact deadline (`2 * heartbeat_interval +
+    // heartbeat_min_interval`), so a follower cannot accept a stale contact
+    // after it could already have started its own election.
     //
     // The maximum is also the leader lease: a leader serves linearizable reads
-    // while a quorum is within this window, and a local follower lease read
-    // would be up to the same window stale. Follower reads must therefore go
-    // through ReadIndex instead of trusting the lease.
+    // while a quorum is within this window, and a locally cached lease read on
+    // a follower would be up to the same window stale. Follower reads instead
+    // require a recent leader contact and leader-reported commit.
     pub openraft_election_timeout_min_ms: u64,
     pub openraft_election_timeout_max_ms: u64,
 
@@ -465,25 +467,46 @@ impl JournalConf {
     /// transfer engine's default capacity.
     pub const MAX_UFS_REPLAY_WINDOW: usize = 64;
 
-    /// Derives a conservative follower-read/passive-state contact deadline as
-    /// two Raft heartbeat periods. Configuration validation also requires it
-    /// to remain strictly below the minimum election timeout.
+    /// Derives a conservative follower-read/passive-state contact deadline.
+    /// raft-rs uses two Raft heartbeat periods; openraft uses the minimum
+    /// heartbeat suppression interval plus two heartbeat intervals.
+    /// Configuration validation also requires it to remain strictly below the
+    /// minimum election timeout.
     pub fn follower_read_contact_timeout_ms(&self) -> CommonResult<u64> {
-        let Ok(heartbeat_ticks) = u64::try_from(self.raft_heartbeat_tick) else {
-            return err_box!("journal.raft_heartbeat_tick exceeds u64");
-        };
-        if self.raft_tick_interval_ms == 0 || heartbeat_ticks == 0 {
-            return err_box!(
-                "journal Raft tick interval and heartbeat ticks must be greater than zero"
-            );
-        }
-        match self
-            .raft_tick_interval_ms
-            .checked_mul(heartbeat_ticks)
-            .and_then(|heartbeat_ms| heartbeat_ms.checked_mul(2))
-        {
-            Some(timeout_ms) => Ok(timeout_ms),
-            None => err_box!("journal follower readiness contact timeout overflows u64"),
+        match self.backend {
+            JournalBackend::RaftRs => {
+                let Ok(heartbeat_ticks) = u64::try_from(self.raft_heartbeat_tick) else {
+                    return err_box!("journal.raft_heartbeat_tick exceeds u64");
+                };
+                if self.raft_tick_interval_ms == 0 || heartbeat_ticks == 0 {
+                    return err_box!(
+                        "journal Raft tick interval and heartbeat ticks must be greater than zero"
+                    );
+                }
+                match self
+                    .raft_tick_interval_ms
+                    .checked_mul(heartbeat_ticks)
+                    .and_then(|heartbeat_ms| heartbeat_ms.checked_mul(2))
+                {
+                    Some(timeout_ms) => Ok(timeout_ms),
+                    None => err_box!("journal follower readiness contact timeout overflows u64"),
+                }
+            }
+            JournalBackend::OpenRaft => {
+                if self.openraft_heartbeat_interval_ms == 0 {
+                    return err_box!(
+                        "journal openraft heartbeat interval must be greater than zero"
+                    );
+                }
+                match self
+                    .openraft_heartbeat_min_interval_ms
+                    .checked_add(self.openraft_heartbeat_interval_ms)
+                    .and_then(|v| v.checked_add(self.openraft_heartbeat_interval_ms))
+                {
+                    Some(timeout_ms) => Ok(timeout_ms),
+                    None => err_box!("journal follower readiness contact timeout overflows u64"),
+                }
+            }
         }
     }
 
@@ -491,26 +514,39 @@ impl JournalConf {
         self.write_acks == WriteAcks::Quorum
     }
 
-    /// Returns the shortest effective election timeout, including raft-rs's
-    /// `min_election_tick == 0` fallback to `election_tick`. Arithmetic is
-    /// checked rather than allowing extreme values to wrap into a deadline.
+    /// Returns the shortest effective election timeout. For raft-rs this
+    /// includes the `min_election_tick == 0` fallback to `election_tick`;
+    /// arithmetic is checked rather than allowing extreme values to wrap into
+    /// a deadline.
     pub fn minimum_election_timeout_ms(&self) -> CommonResult<u64> {
-        let configured_minimum = if self.raft_min_election_ticks == 0 {
-            self.raft_election_tick
-        } else {
-            self.raft_min_election_ticks
-        };
-        let Ok(min_election_ticks) = u64::try_from(configured_minimum) else {
-            return err_box!("journal effective minimum election ticks exceeds u64");
-        };
-        if self.raft_tick_interval_ms == 0 || min_election_ticks == 0 {
-            return err_box!(
-                "journal Raft tick interval and effective minimum election ticks must be greater than zero"
-            );
-        }
-        match self.raft_tick_interval_ms.checked_mul(min_election_ticks) {
-            Some(timeout_ms) => Ok(timeout_ms),
-            None => err_box!("journal minimum election timeout overflows u64"),
+        match self.backend {
+            JournalBackend::RaftRs => {
+                let configured_minimum = if self.raft_min_election_ticks == 0 {
+                    self.raft_election_tick
+                } else {
+                    self.raft_min_election_ticks
+                };
+                let Ok(min_election_ticks) = u64::try_from(configured_minimum) else {
+                    return err_box!("journal effective minimum election ticks exceeds u64");
+                };
+                if self.raft_tick_interval_ms == 0 || min_election_ticks == 0 {
+                    return err_box!(
+                        "journal Raft tick interval and effective minimum election ticks must be greater than zero"
+                    );
+                }
+                match self.raft_tick_interval_ms.checked_mul(min_election_ticks) {
+                    Some(timeout_ms) => Ok(timeout_ms),
+                    None => err_box!("journal minimum election timeout overflows u64"),
+                }
+            }
+            JournalBackend::OpenRaft => {
+                if self.openraft_election_timeout_min_ms == 0 {
+                    return err_box!(
+                        "journal openraft minimum election timeout must be greater than zero"
+                    );
+                }
+                Ok(self.openraft_election_timeout_min_ms)
+            }
         }
     }
 

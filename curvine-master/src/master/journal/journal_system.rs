@@ -37,7 +37,6 @@ use curvine_raft::raft::{
 use curvine_runtime::common::FileUtils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::{AtomicCounter, StateCtl};
-use log::warn;
 use prost::Message;
 use raft::eraftpb::Entry;
 use raft::Storage;
@@ -377,11 +376,6 @@ impl JournalSystem {
                     "member recovery is not implemented on the openraft journal backend"
                 );
             }
-            if conf.master.follower_reads_enabled || conf.master.follower_worker_state_enabled {
-                warn!(
-                    "journal.backend=openraft does not publish follower readiness; follower reads and follower worker state stay inactive"
-                );
-            }
         }
 
         Ok(())
@@ -445,7 +439,7 @@ impl JournalSystem {
         conf: &ClusterConf,
         rt: &Arc<Runtime>,
     ) -> FsResult<(Backend, FsInitParts, MasterMonitor)> {
-        let master_monitor = MasterMonitor::default();
+        let (_, _, _, _, master_monitor) = Self::new_monitors();
 
         let writer = JournalWriter::new(&conf.journal)?;
         let parts =

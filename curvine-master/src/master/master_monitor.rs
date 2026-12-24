@@ -19,7 +19,9 @@ use curvine_raft::raft::{FollowerReadinessMonitor, FollowerReadinessSnapshot};
 use curvine_runtime::sync::{AtomicCounter, StateCtl, StateListener, StateMonitor};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+type FollowerReadinessRefresher = Box<dyn Fn(&FollowerReadinessMonitor) + Send + Sync + 'static>;
 
 // master state controller
 #[repr(i8)]
@@ -43,6 +45,7 @@ pub struct MasterMonitor {
     pub(crate) journal_ctl: StateCtl,
     pub fs_ctl: StateCtl,
     follower_readiness: FollowerReadinessMonitor,
+    readiness_refresher: Arc<OnceLock<FollowerReadinessRefresher>>,
     /// Raft term published by the journal backend (the raft-rs loader, or the
     /// openraft metrics recorder). Client-session lease
     /// epochs are keyed on it: a promotion always carries a higher term than the
@@ -114,6 +117,7 @@ impl MasterMonitor {
             term,
             applied_term: Arc::new(AtomicCounter::new(0)),
             follower_readiness,
+            readiness_refresher: Arc::new(OnceLock::new()),
             monitor: journal,
         }
     }
@@ -125,7 +129,21 @@ impl MasterMonitor {
 
     /// Returns current Raft contact and actual journal replay observations.
     pub fn follower_readiness_snapshot(&self) -> FollowerReadinessSnapshot {
+        if let Some(refresh) = self.readiness_refresher.get() {
+            refresh(&self.follower_readiness);
+        }
         self.follower_readiness.snapshot()
+    }
+
+    pub(crate) fn follower_readiness(&self) -> FollowerReadinessMonitor {
+        self.follower_readiness.clone()
+    }
+
+    pub(crate) fn set_follower_readiness_refresher(
+        &self,
+        refresher: impl Fn(&FollowerReadinessMonitor) + Send + Sync + 'static,
+    ) {
+        let _ = self.readiness_refresher.set(Box::new(refresher));
     }
 
     /// Raft term of the last persisted hard state; 0 before the first one.

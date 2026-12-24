@@ -562,6 +562,8 @@ impl JournalStateMachine {
         meta: &SnapshotMetaOf<Config>,
         snapshot: SnapshotData,
     ) -> FsResult<()> {
+        let readiness = self.monitor.follower_readiness();
+        readiness.set_replay_ready(false);
         snapshot.files_data.check_ready()?;
         let dir = snapshot.files_data.dir.clone();
         if !self.snapshot_dirs.keep(&dir) {
@@ -655,6 +657,8 @@ impl JournalStateMachine {
             "journal snapshot installed: node {}, applied {:?}, dir {}",
             self.core.node_id, applied, dir
         );
+        readiness.observe_applied(snapshot_id);
+        readiness.set_replay_ready(true);
         Ok(())
     }
 
@@ -666,19 +670,34 @@ impl JournalStateMachine {
             return Ok(());
         }
 
+        let readiness = self.monitor.follower_readiness();
         let core = self.core.clone();
         let applied = self.applied;
-        let output = spawn_blocking(move || core.apply_entries(batch, applied)).await??;
+        let result: FsResult<_> = spawn_blocking(move || core.apply_entries(batch, applied))
+            .await
+            .map_err(Into::into)
+            .and_then(|r| r.map_err(Into::into));
+        let output = match result {
+            Ok(output) => output,
+            Err(e) => {
+                readiness.set_replay_ready(false);
+                return Err(e);
+            }
+        };
 
         self.applied = output.applied;
-        if let Some(id) = output.applied {
+        readiness.observe_applied(self.applied.map_or(0, |id| id.index()));
+        if let Some(id) = self.applied {
             self.monitor.set_applied_term(id.leader_id.term);
         }
         if let Some(membership) = output.membership {
             self.membership = membership;
         }
         if let Some(dir) = output.snapshot_dir {
-            self.save_snapshot(Some(dir)).await?;
+            if let Err(e) = self.save_snapshot(Some(dir)).await {
+                readiness.set_replay_ready(false);
+                return Err(e);
+            }
             // The barrier checkpoint is already stored; record it with the
             // openraft engine so raft-log purge can advance. The leader reuses
             // that stored snapshot, so the build writes nothing new.
@@ -1083,6 +1102,10 @@ mod tests {
     #[tokio::test]
     async fn corrupt_batch_follows_ignore_reply_error() {
         let mut skip = Env::new("corrupt-skip", true, 42);
+        skip.fs
+            .master_monitor
+            .follower_readiness()
+            .set_replay_ready(true);
         skip.sm
             .apply(stream::iter(batch(vec![corrupt(1)])))
             .await
@@ -1098,9 +1121,19 @@ mod tests {
                 .index,
             1
         );
+        assert!(
+            skip.fs
+                .master_monitor
+                .follower_readiness_snapshot()
+                .replay_ready
+        );
         skip.shutdown();
 
         let mut fail = Env::new("corrupt-fail", false, 42);
+        fail.fs
+            .master_monitor
+            .follower_readiness()
+            .set_replay_ready(true);
         let err = fail
             .sm
             .apply(stream::iter(batch(vec![corrupt(1)])))
@@ -1121,6 +1154,13 @@ mod tests {
                 .index,
             0
         );
+        assert!(
+            !fail
+                .fs
+                .master_monitor
+                .follower_readiness_snapshot()
+                .replay_ready
+        );
         fail.shutdown();
     }
 
@@ -1136,6 +1176,13 @@ mod tests {
             )])))
             .await
             .unwrap();
+        assert_eq!(
+            env.fs
+                .master_monitor
+                .follower_readiness_snapshot()
+                .applied_index,
+            Some(1)
+        );
         let mut builder = env.sm.get_snapshot_builder().await;
         let snapshot = builder.build_snapshot().await.unwrap();
         drop(builder);
@@ -1158,12 +1205,40 @@ mod tests {
         assert!(fs.exists("/keep").unwrap());
         assert!(!fs.exists("/gone").unwrap());
         assert_eq!(env.sm.applied_state().await.unwrap().0, Some(log_id(1)));
+        let readiness = env.fs.master_monitor.follower_readiness_snapshot();
+        assert_eq!(readiness.applied_index, Some(1));
+        assert!(readiness.replay_ready);
         let state = env.sm.core.applier.fsm_state_snapshot().unwrap();
         assert_eq!(state.applied.index, 1);
         assert_eq!(state.applied.op_id, 11);
         let current = env.sm.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(current.meta.last_log_id, Some(log_id(1)));
 
+        env.shutdown();
+    }
+
+    #[tokio::test]
+    async fn snapshot_install_failure_clears_replay_ready() {
+        let mut env = Env::new("snapshot-fail-ready", false, 42);
+        env.fs
+            .master_monitor
+            .follower_readiness()
+            .set_replay_ready(true);
+        let meta = SnapshotMetaOf::<Config> {
+            last_log_id: Some(log_id(1)),
+            last_membership: env.sm.membership.clone(),
+        };
+        assert!(
+            RaftStateMachine::install_snapshot(&mut env.sm, &meta, SnapshotData::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            !env.fs
+                .master_monitor
+                .follower_readiness_snapshot()
+                .replay_ready
+        );
         env.shutdown();
     }
 

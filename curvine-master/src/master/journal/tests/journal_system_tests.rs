@@ -420,6 +420,19 @@ mod openraft_backend_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        while fs.master_monitor.follower_readiness_snapshot().role != RoleState::Leader {
+            if Instant::now() > deadline {
+                panic!(
+                    "openraft readiness never observed leadership: {:?}",
+                    fs.master_monitor.follower_readiness_snapshot()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let readiness = fs.master_monitor.follower_readiness_snapshot();
+        assert!(readiness.replay_ready);
+        assert!(readiness.applied_index.is_some());
+
         fs.mkdir("/openraft-dir", true)?;
         while metrics.journal_flush_count.get() == flushes_before {
             if Instant::now() > deadline {

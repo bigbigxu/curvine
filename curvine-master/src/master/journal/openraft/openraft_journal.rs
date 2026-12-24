@@ -13,13 +13,17 @@ use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_openraft::log::{LogStorage, RocksLogStorage};
+use curvine_openraft::openraft_core::async_runtime::WatchReceiver;
 use curvine_openraft::openraft_core::entry::EntryPayload;
 use curvine_openraft::openraft_core::storage::{RaftLogReader, RaftLogStorage};
+use curvine_openraft::openraft_core::type_config::alias::{SerdeInstantOf, WatchReceiverOf};
+use curvine_openraft::openraft_core::vote::RaftTerm;
+use curvine_openraft::openraft_core::{Instant, RaftMetrics, ServerState};
 use curvine_openraft::rpc::{RaftClientFactory, RaftServer};
 use curvine_openraft::snapshot::{SnapshotDirManager, SnapshotFetcher};
-use curvine_openraft::{JournalConfExt, RaftNode, StoredSnapshot};
+use curvine_openraft::{Config, JournalConfExt, RaftNode, StoredSnapshot};
 use curvine_raft::proto::raft::FsmState;
-use curvine_raft::raft::RoleStateListener;
+use curvine_raft::raft::{FollowerReadinessMonitor, RoleState, RoleStateListener};
 use curvine_rpc::handler::LimitConf;
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -41,6 +45,97 @@ impl OpenRaftShutdown {
         }
         self.ufs_stopped.set(true);
         self.sender_stopped.set(true);
+    }
+}
+
+fn readiness_role(state: ServerState) -> RoleState {
+    match state {
+        ServerState::Leader => RoleState::Leader,
+        ServerState::Follower => RoleState::Follower,
+        ServerState::Shutdown => RoleState::Exit,
+        ServerState::Learner | ServerState::Candidate => RoleState::Init,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadinessObservation {
+    role: RoleState,
+    term: u64,
+    leader_id: u64,
+    commit_index: u64,
+    leader_commit_index: Option<u64>,
+    leader_contact: Option<SerdeInstantOf<Config>>,
+}
+
+impl ReadinessObservation {
+    fn from_metrics(metrics: &RaftMetrics<Config>) -> Self {
+        Self {
+            role: readiness_role(metrics.state),
+            term: metrics.current_term.as_u64().unwrap_or(0),
+            leader_id: metrics.current_leader.unwrap_or(0),
+            commit_index: metrics.local_committed.as_ref().map_or(0, |id| id.index()),
+            leader_commit_index: metrics.cluster_committed.as_ref().map(|id| id.index()),
+            leader_contact: metrics.last_leader_contact,
+        }
+    }
+}
+
+struct OpenRaftReadiness {
+    rx: WatchReceiverOf<Config, RaftMetrics<Config>>,
+    last: Mutex<Option<ReadinessObservation>>,
+}
+
+impl OpenRaftReadiness {
+    fn new(rx: WatchReceiverOf<Config, RaftMetrics<Config>>) -> Self {
+        Self {
+            rx,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn refresh(&self, readiness: &FollowerReadinessMonitor) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let observation = {
+            let metrics = self.rx.borrow_watched();
+            ReadinessObservation::from_metrics(&metrics)
+        };
+        if *last == Some(observation) {
+            return;
+        }
+        let previous = *last;
+        *last = Some(observation);
+        publish_readiness(readiness, previous, observation);
+    }
+}
+
+fn publish_readiness(
+    readiness: &FollowerReadinessMonitor,
+    previous: Option<ReadinessObservation>,
+    observation: ReadinessObservation,
+) {
+    let previous_contact = previous.and_then(|observation| observation.leader_contact);
+    let new_contact =
+        observation.leader_contact.is_some() && observation.leader_contact != previous_contact;
+    if new_contact && observation.role == RoleState::Follower && observation.leader_id != 0 {
+        let contact_age = observation
+            .leader_contact
+            .map(|contact| contact.elapsed())
+            .unwrap_or_default();
+        readiness.observe_raft_state_with_leader_contact_age(
+            observation.role,
+            observation.term,
+            observation.leader_id,
+            observation.commit_index,
+            observation.leader_commit_index,
+            contact_age,
+        );
+    } else {
+        readiness.observe_raft_state(
+            observation.role,
+            observation.term,
+            observation.leader_id,
+            observation.commit_index,
+        );
     }
 }
 
@@ -301,6 +396,14 @@ impl OpenRaftJournal {
         ))?;
         let node = Arc::new(node);
 
+        let readiness = monitor.follower_readiness();
+        readiness.observe_applied(applier.get_applied()?.index);
+        readiness.set_replay_ready(true);
+        let readiness_refresher = OpenRaftReadiness::new(node.metrics_watch());
+        monitor.set_follower_readiness_refresher(move |readiness| {
+            readiness_refresher.refresh(readiness);
+        });
+
         if has_snapshot {
             crate::fault_point! {
                 sync,
@@ -414,11 +517,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use curvine_config::MasterConf;
+    use curvine_openraft::openraft_core::metrics::SerdeInstant;
     use curvine_openraft::openraft_core::type_config::alias::{
         LeaderIdOf, MembershipOf, SnapshotMetaOf, StoredMembershipOf,
     };
+    use curvine_openraft::openraft_core::type_config::TypeConfigExt;
     use curvine_openraft::openraft_core::vote::RaftLeaderId;
-    use curvine_openraft::{Config, LabNode, LogId, SnapshotData, SnapshotFileList};
+    use curvine_openraft::{LabNode, LogId, SnapshotData, SnapshotFileList};
 
     use super::*;
 
@@ -637,5 +742,51 @@ mod tests {
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maps_openraft_server_state_to_role_state() {
+        assert_eq!(readiness_role(ServerState::Leader), RoleState::Leader);
+        assert_eq!(readiness_role(ServerState::Follower), RoleState::Follower);
+        assert_eq!(readiness_role(ServerState::Shutdown), RoleState::Exit);
+        assert_eq!(readiness_role(ServerState::Learner), RoleState::Init);
+        assert_eq!(readiness_role(ServerState::Candidate), RoleState::Init);
+    }
+
+    #[test]
+    fn readiness_publish_refreshes_contact_only_for_new_leader_contact() {
+        let readiness = FollowerReadinessMonitor::default();
+        let first = SerdeInstant::new(Config::now());
+        let observation = ReadinessObservation {
+            role: RoleState::Follower,
+            term: 2,
+            leader_id: 1,
+            commit_index: 3,
+            leader_commit_index: Some(3),
+            leader_contact: Some(first),
+        };
+
+        publish_readiness(&readiness, None, observation);
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.leader_contact_sequence, 1);
+        assert_eq!(snapshot.leader_commit_index, Some(3));
+        assert!(snapshot.leader_contact_age.is_some());
+
+        publish_readiness(&readiness, Some(observation), observation);
+        assert_eq!(readiness.snapshot().leader_contact_sequence, 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = SerdeInstant::new(Config::now());
+        assert_ne!(first, second);
+        let next = ReadinessObservation {
+            commit_index: 4,
+            leader_commit_index: Some(4),
+            leader_contact: Some(second),
+            ..observation
+        };
+        publish_readiness(&readiness, Some(observation), next);
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.leader_contact_sequence, 2);
+        assert_eq!(snapshot.leader_commit_index, Some(4));
     }
 }

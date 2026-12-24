@@ -258,7 +258,113 @@ pub fn warn_unknown_keys(raw: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JournalBackend;
     use std::fs;
+
+    #[test]
+    fn follower_read_contact_deadline_is_two_heartbeats_and_below_election_timeout() {
+        let mut conf = ClusterConf::default();
+        conf.journal.backend = JournalBackend::RaftRs;
+        conf.master.follower_reads_enabled = true;
+        assert_eq!(
+            conf.journal.follower_read_contact_timeout_ms().unwrap(),
+            1_800
+        );
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 3_000);
+        conf.validate().unwrap();
+    }
+
+    #[test]
+    fn openraft_follower_read_contact_deadline_is_below_election_timeout() {
+        let mut conf = ClusterConf::default();
+        conf.master.follower_reads_enabled = true;
+        assert_eq!(conf.journal.backend, JournalBackend::OpenRaft);
+        assert_eq!(
+            conf.journal.follower_read_contact_timeout_ms().unwrap(),
+            9_000
+        );
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 10_000);
+        conf.validate().unwrap();
+    }
+
+    #[test]
+    fn enabled_follower_features_reject_contact_deadline_at_or_above_election_timeout() {
+        let mut conf = ClusterConf::default();
+        conf.journal.backend = JournalBackend::RaftRs;
+        conf.master.follower_reads_enabled = true;
+        conf.journal.raft_heartbeat_tick = 5;
+        let error = conf.validate().unwrap_err().to_string();
+        assert!(error.contains("follower readiness contact timeout"));
+
+        let mut passive_state = ClusterConf::default();
+        passive_state.journal.backend = JournalBackend::RaftRs;
+        passive_state.master.follower_worker_state_enabled = true;
+        passive_state.journal.raft_heartbeat_tick = 5;
+        let error = passive_state.validate().unwrap_err().to_string();
+        assert!(error.contains("follower readiness contact timeout"));
+
+        let mut openraft = ClusterConf::default();
+        openraft.master.follower_reads_enabled = true;
+        openraft.journal.openraft_heartbeat_min_interval_ms = 5_000;
+        let error = openraft.validate().unwrap_err().to_string();
+        assert!(error.contains("follower readiness contact timeout"));
+    }
+
+    #[test]
+    fn enabled_follower_reads_reject_zero_or_overflowed_raft_timing() {
+        let mut zero_ticks = ClusterConf::default();
+        zero_ticks.journal.backend = JournalBackend::RaftRs;
+        zero_ticks.master.follower_reads_enabled = true;
+        zero_ticks.journal.raft_heartbeat_tick = 0;
+        assert!(zero_ticks
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("heartbeat ticks must be greater than zero"));
+
+        let mut overflow = ClusterConf::default();
+        overflow.journal.backend = JournalBackend::RaftRs;
+        overflow.master.follower_reads_enabled = true;
+        overflow.journal.raft_tick_interval_ms = u64::MAX;
+        overflow.journal.raft_heartbeat_tick = 2;
+        assert!(overflow
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("contact timeout overflows"));
+
+        let mut openraft_zero_heartbeat = ClusterConf::default();
+        openraft_zero_heartbeat.master.follower_reads_enabled = true;
+        openraft_zero_heartbeat
+            .journal
+            .openraft_heartbeat_interval_ms = 0;
+        assert!(openraft_zero_heartbeat
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("openraft heartbeat interval must be greater than zero"));
+
+        let mut openraft_overflow = ClusterConf::default();
+        openraft_overflow.master.follower_reads_enabled = true;
+        openraft_overflow.journal.openraft_heartbeat_min_interval_ms = u64::MAX;
+        openraft_overflow.journal.openraft_heartbeat_interval_ms = 1;
+        assert!(openraft_overflow
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("contact timeout overflows"));
+
+        let mut openraft_zero_election = ClusterConf::default();
+        openraft_zero_election.master.follower_reads_enabled = true;
+        openraft_zero_election
+            .journal
+            .openraft_election_timeout_min_ms = 0;
+        assert!(openraft_zero_election
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("openraft minimum election timeout must be greater than zero"));
+    }
 
     #[test]
     fn clean_document_has_no_unknown_keys() {
@@ -423,55 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn follower_read_contact_deadline_is_two_heartbeats_and_below_election_timeout() {
-        let mut conf = ClusterConf::default();
-        conf.master.follower_reads_enabled = true;
-        assert_eq!(
-            conf.journal.follower_read_contact_timeout_ms().unwrap(),
-            1_800
-        );
-        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 3_000);
-        conf.validate().unwrap();
-    }
-
-    #[test]
-    fn enabled_follower_features_reject_contact_deadline_at_or_above_election_timeout() {
-        let mut conf = ClusterConf::default();
-        conf.master.follower_reads_enabled = true;
-        conf.journal.raft_heartbeat_tick = 5;
-        let error = conf.validate().unwrap_err().to_string();
-        assert!(error.contains("follower readiness contact timeout"));
-
-        let mut passive_state = ClusterConf::default();
-        passive_state.master.follower_worker_state_enabled = true;
-        passive_state.journal.raft_heartbeat_tick = 5;
-        let error = passive_state.validate().unwrap_err().to_string();
-        assert!(error.contains("follower readiness contact timeout"));
-    }
-
-    #[test]
-    fn enabled_follower_reads_reject_zero_or_overflowed_raft_timing() {
-        let mut zero_ticks = ClusterConf::default();
-        zero_ticks.master.follower_reads_enabled = true;
-        zero_ticks.journal.raft_heartbeat_tick = 0;
-        assert!(zero_ticks
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("heartbeat ticks must be greater than zero"));
-
-        let mut overflow = ClusterConf::default();
-        overflow.master.follower_reads_enabled = true;
-        overflow.journal.raft_tick_interval_ms = u64::MAX;
-        overflow.journal.raft_heartbeat_tick = 2;
-        assert!(overflow
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("contact timeout overflows"));
-    }
-
-    #[test]
     fn transfer_mode_validation_is_wired_into_the_cluster_pipeline() {
         let mut embedded = ClusterConf::default();
         embedded.transfer.mode = Some(crate::TransferMode::Embedded);
@@ -502,6 +559,7 @@ mod tests {
     #[test]
     fn zero_minimum_election_ticks_use_the_raft_election_tick_fallback() {
         let mut conf = ClusterConf::default();
+        conf.journal.backend = JournalBackend::RaftRs;
         conf.master.follower_reads_enabled = true;
         conf.journal.raft_min_election_ticks = 0;
         conf.journal.raft_election_tick = 7;
@@ -510,6 +568,7 @@ mod tests {
         conf.validate().unwrap();
 
         let mut too_short_fallback = ClusterConf::default();
+        too_short_fallback.journal.backend = JournalBackend::RaftRs;
         too_short_fallback.master.follower_reads_enabled = true;
         too_short_fallback.journal.raft_min_election_ticks = 0;
         too_short_fallback.journal.raft_election_tick = 6;
