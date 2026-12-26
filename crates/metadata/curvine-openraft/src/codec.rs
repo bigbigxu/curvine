@@ -237,3 +237,35 @@ impl LabCodec for ReportSnapshotResponse {
         ProtoUtils::report_snapshot_response_from_proto(proto)
     }
 }
+
+pub struct ReplaceMemberRequest {
+    pub new_id: u64,
+}
+
+pub struct ReplaceMemberResponse {
+    pub replaced: bool,
+}
+
+impl LabCodec for ReplaceMemberRequest {
+    type Proto = ReplaceMemberRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::replace_member_request_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::replace_member_request_from_proto(proto)
+    }
+}
+
+impl LabCodec for ReplaceMemberResponse {
+    type Proto = ReplaceMemberResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::replace_member_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::replace_member_response_from_proto(proto)
+    }
+}

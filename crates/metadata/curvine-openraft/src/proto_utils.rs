@@ -35,10 +35,11 @@ use crate::codec::{
     AppendErrorProto, EntryPayloadProto, EntryProto, FullSnapshotRequestProto, LeaderIdProto,
     LogIdProto, MembershipConfig, MembershipNode, MembershipProto, ReportSnapshotRequest,
     ReportSnapshotRequestProto, ReportSnapshotResponse, ReportSnapshotResponseProto,
-    SnapshotDataProto, SnapshotFileInfoProto, SnapshotFileListProto, SnapshotMetaProto,
-    SnapshotProto, SnapshotResponseProto, StoredMembershipProto, TransferLeaderErrorProto,
-    TransferLeaderRequestProto, TransferLeaderResponseProto, VoteProto, VoteRequestProto,
-    VoteResponseProto,
+    ReplaceMemberRequest, ReplaceMemberRequestProto, ReplaceMemberResponse,
+    ReplaceMemberResponseProto, SnapshotDataProto, SnapshotFileInfoProto, SnapshotFileListProto,
+    SnapshotMetaProto, SnapshotProto, SnapshotResponseProto, StoredMembershipProto,
+    TransferLeaderErrorProto, TransferLeaderRequestProto, TransferLeaderResponseProto, VoteProto,
+    VoteRequestProto, VoteResponseProto,
 };
 use crate::types::LabCommand;
 use crate::types::LabNode;
@@ -603,6 +604,36 @@ impl ProtoUtils {
     ) -> LabResult<ReportSnapshotResponse> {
         Ok(ReportSnapshotResponse {
             accepted: proto.accepted,
+        })
+    }
+
+    pub fn replace_member_request_to_proto(
+        req: &ReplaceMemberRequest,
+    ) -> ReplaceMemberRequestProto {
+        ReplaceMemberRequestProto { new_id: req.new_id }
+    }
+
+    pub fn replace_member_request_from_proto(
+        proto: ReplaceMemberRequestProto,
+    ) -> LabResult<ReplaceMemberRequest> {
+        Ok(ReplaceMemberRequest {
+            new_id: proto.new_id,
+        })
+    }
+
+    pub fn replace_member_response_to_proto(
+        resp: &ReplaceMemberResponse,
+    ) -> ReplaceMemberResponseProto {
+        ReplaceMemberResponseProto {
+            replaced: resp.replaced,
+        }
+    }
+
+    pub fn replace_member_response_from_proto(
+        proto: ReplaceMemberResponseProto,
+    ) -> LabResult<ReplaceMemberResponse> {
+        Ok(ReplaceMemberResponse {
+            replaced: proto.replaced,
         })
     }
 }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,11 +25,13 @@ use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
 use curvine_openraft::{LabError, LabGroup, LabNode, LabResponse, RaftNode, StoredSnapshot};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_rpc::handler::LimitConf;
+use curvine_rpc::server::ServerStateListener;
 use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
 use curvine_runtime::runtime::Runtime;
 use openraft_core::storage::RaftLogStorage;
 use openraft_core::type_config::async_runtime::WatchReceiver;
-use openraft_core::ReadPolicy;
+use openraft_core::{ReadPolicy, ServerState};
+use tokio::sync::Notify;
 
 type TestNode = RaftNode<RocksLogStorage, KVStateMachine>;
 
@@ -120,6 +123,105 @@ async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> Te
     let conf = test_conf(peers, peer.id);
     let kv_dir = Utils::test_sub_dir(format!("openraft-three-node-kv-{}", Utils::rand_id()));
     start_node_with(peer, peers, rt, conf, kv_dir, true).await
+}
+
+/// Like `test_conf`, but pins `journal_dir` so a node can be reopened on the
+/// same storage after a restart.
+fn conf_at(peers: &[RaftPeer], id: u64, journal_dir: &str) -> Arc<JournalConf> {
+    let peer = peers.iter().find(|peer| peer.id == id).unwrap();
+    Arc::new(JournalConf {
+        hostname: peer.hostname.clone(),
+        rpc_port: peer.port,
+        journal_addrs: peers.to_vec(),
+        journal_dir: journal_dir.to_string(),
+        openraft_election_timeout_min_ms: 1_000,
+        openraft_election_timeout_max_ms: 2_000,
+        openraft_heartbeat_interval_ms: 250,
+        openraft_heartbeat_min_interval_ms: 500,
+        openraft_max_in_snapshot_log_to_keep: 0,
+        openraft_purge_batch_size: 1,
+        snapshot_read_chunk_size: 1024,
+        snapshot_download_parallel: 2,
+        ..Default::default()
+    })
+}
+
+/// A raft node plus the RPC server that serves its peers. The server must be
+/// stopped and dropped before its storage directory can be reopened.
+struct Serving {
+    node: TestNode,
+    listener: ServerStateListener,
+    stop: Arc<Notify>,
+}
+
+async fn start_serving(
+    peer: &RaftPeer,
+    peers: &[RaftPeer],
+    rt: Arc<Runtime>,
+    conf: Arc<JournalConf>,
+    kv_dir: String,
+    format: bool,
+) -> Serving {
+    let factory = test_factory(&conf, peers, peer.id, rt);
+    let log_storage = RocksLogStorage::new(conf.db_conf(), format)
+        .unwrap()
+        .with_node_id(peer.id);
+    let db = DBEngine::new(DBConf::new(kv_dir.as_str()), format).unwrap();
+    let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
+
+    let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
+        .await
+        .unwrap();
+
+    let (mut listener, stop) = RaftServer::new(
+        node.id(),
+        node.raft().clone(),
+        factory,
+        SnapshotDirManager::new(),
+        conf,
+        LimitConf::new(64, 1024),
+    )
+    .start_with_stop();
+    listener.wait_startup().await.unwrap();
+
+    Serving {
+        node,
+        listener,
+        stop,
+    }
+}
+
+impl Serving {
+    /// Stops the server, drops the node, and lets the storage handles release
+    /// before a fresh incarnation reopens the same directory.
+    async fn shutdown(self) {
+        let Serving {
+            node,
+            mut listener,
+            stop,
+        } = self;
+        stop.notify_one();
+        listener.wait_stop().await.unwrap();
+        node.shutdown().await.unwrap();
+        drop(node);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn wait_for_leader(nodes: &[&Serving], timeout: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        for serving in nodes {
+            if serving.node.raft().metrics().borrow_watched().state == ServerState::Leader {
+                return serving.node.id();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no leader elected among the rebuilt voters"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn read(node: &TestNode, key: &str) -> Option<Vec<u8>> {
@@ -477,3 +579,245 @@ async fn three_nodes_elect_one_leader_and_replicate_writes() {
         node.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replace_member_promotes_a_fresh_id_and_drops_the_old_one() {
+    let voters = test_peers();
+    let new_peer = RaftPeer::new(4, "127.0.0.1", NetUtils::hold_available_port());
+    let mut peers = voters.clone();
+    peers.push(new_peer.clone());
+    let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
+
+    let mut nodes = Vec::new();
+    for peer in &voters {
+        let conf = test_conf(&voters, peer.id);
+        let kv_dir = Utils::test_sub_dir(format!("openraft-replace-kv-{}", Utils::rand_id()));
+        nodes.push(start_node_with(peer, &peers, rt.clone(), conf, kv_dir, true).await);
+    }
+    for node in nodes.iter().skip(1) {
+        node.run();
+    }
+    let leader_id = nodes[0].start(TIMEOUT).await.unwrap();
+    wait_all_see_leader(&nodes, leader_id, TIMEOUT).await;
+    let leader = nodes.iter().find(|node| node.id() == leader_id).unwrap();
+    leader.wait_leader_ready(TIMEOUT).await.unwrap();
+    assert_eq!(leader.voters(), BTreeSet::from([1, 2, 3]));
+
+    write(leader, KvCommand::set("k1", "v1")).await;
+
+    let new_conf = test_conf(&peers, new_peer.id);
+    let new_kv_dir = Utils::test_sub_dir(format!("openraft-replace-kv-{}", Utils::rand_id()));
+    let new_node = start_node_with(&new_peer, &peers, rt.clone(), new_conf, new_kv_dir, true).await;
+    new_node.run();
+
+    leader
+        .replace_member(
+            3,
+            new_peer.id,
+            LabNode::new("127.0.0.1", new_peer.port as u32),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leader.voters(), BTreeSet::from([1, 2, 4]));
+
+    write(leader, KvCommand::set("k2", "v2")).await;
+    assert_eq!(
+        follower_read(leader, &new_node, "k1").await,
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        follower_read(leader, &new_node, "k2").await,
+        Some(b"v2".to_vec())
+    );
+
+    let mut all = nodes;
+    all.push(new_node);
+    for node in all {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// The full operator loop: a voter is lost, the operator repoints its
+/// `journal_addrs` slot at a fresh id, and the surviving majority self-heals by
+/// swapping the lost voter for the fresh one over raft RPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_member_self_heals_the_lost_voter_over_rpc() {
+    let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
+
+    // Founding config {1,2,3}; node 3 is never started, so it is the lost voter.
+    let founders = vec![
+        RaftPeer::new(1, "127.0.0.1", NetUtils::hold_available_port()),
+        RaftPeer::new(2, "127.0.0.1", NetUtils::hold_available_port()),
+        RaftPeer::new(3, "127.0.0.1", NetUtils::hold_available_port()),
+    ];
+    // After the operator reassigns the lost slot to fresh id 4. Nodes 1 and 2
+    // keep their original ports: the persisted membership still addresses them
+    // there, so rebinding elsewhere would make them unreachable to each other.
+    let recovered = vec![
+        founders[0].clone(),
+        founders[1].clone(),
+        RaftPeer::new(4, "127.0.0.1", NetUtils::hold_available_port()),
+    ];
+    let peer = |peers: &[RaftPeer], id: u64| peers.iter().find(|p| p.id == id).unwrap().clone();
+
+    let dir1 = Utils::test_sub_dir(format!("openraft-heal-n1-{}", Utils::rand_id()));
+    let dir2 = Utils::test_sub_dir(format!("openraft-heal-n2-{}", Utils::rand_id()));
+    let kv1 = Utils::test_sub_dir(format!("openraft-heal-kv1-{}", Utils::rand_id()));
+    let kv2 = Utils::test_sub_dir(format!("openraft-heal-kv2-{}", Utils::rand_id()));
+
+    // Phase one: elect a leader over {1,2,3} and commit one entry.
+    let first = vec![
+        start_serving(
+            &peer(&founders, 1),
+            &founders,
+            rt.clone(),
+            conf_at(&founders, 1, &format!("{dir1}/journal")),
+            kv1.clone(),
+            true,
+        )
+        .await,
+        start_serving(
+            &peer(&founders, 2),
+            &founders,
+            rt.clone(),
+            conf_at(&founders, 2, &format!("{dir2}/journal")),
+            kv2.clone(),
+            true,
+        )
+        .await,
+    ];
+    first[1].node.run();
+    let leader_id = first[0].node.start(TIMEOUT).await.unwrap();
+    let leader = &first[if leader_id == 1 { 0 } else { 1 }];
+    leader.node.wait_leader_ready(TIMEOUT).await.unwrap();
+    assert_eq!(leader.node.voters(), BTreeSet::from([1, 2, 3]));
+    write(&leader.node, KvCommand::set("k1", "v1")).await;
+
+    // Restart the two survivors on the reassigned config {1,2,4}, reusing their
+    // storage so the committed membership {1,2,3} is preserved.
+    for serving in first {
+        serving.shutdown().await;
+    }
+    let rebuilt = vec![
+        start_serving(
+            &peer(&recovered, 1),
+            &recovered,
+            rt.clone(),
+            conf_at(&recovered, 1, &format!("{dir1}/journal")),
+            kv1,
+            false,
+        )
+        .await,
+        start_serving(
+            &peer(&recovered, 2),
+            &recovered,
+            rt.clone(),
+            conf_at(&recovered, 2, &format!("{dir2}/journal")),
+            kv2,
+            false,
+        )
+        .await,
+    ];
+    let dir4 = Utils::test_sub_dir(format!("openraft-heal-n4-{}", Utils::rand_id()));
+    let kv4 = Utils::test_sub_dir(format!("openraft-heal-kv4-{}", Utils::rand_id()));
+    let fresh = start_serving(
+        &peer(&recovered, 4),
+        &recovered,
+        rt.clone(),
+        conf_at(&recovered, 4, &format!("{dir4}/journal")),
+        kv4,
+        true,
+    )
+    .await;
+
+    for serving in &rebuilt {
+        serving.node.run();
+    }
+    fresh.node.run();
+
+    let leader_id = wait_for_leader(&[&rebuilt[0], &rebuilt[1]], TIMEOUT).await;
+    let leader = if leader_id == 1 { &rebuilt[0] } else { &rebuilt[1] };
+    leader.node.wait_leader_ready(TIMEOUT).await.unwrap();
+    assert_eq!(leader.node.voters(), BTreeSet::from([1, 2, 3]));
+
+    // A follower must reject the swap; the leader must perform it.
+    let factory = test_factory(
+        &conf_at(&recovered, 4, &format!("{dir4}/journal")),
+        &recovered,
+        4,
+        rt.clone(),
+    );
+    let follower_id = if leader_id == 1 { 2 } else { 1 };
+    let err = factory
+        .client(follower_id)
+        .replace_member(4)
+        .await
+        .expect_err("a follower must reject the replacement");
+    assert!(err.to_string().contains("not leader"), "unexpected: {err}");
+    assert!(
+        factory.client(leader_id).replace_member(4).await.unwrap(),
+        "the leader must rewrite the membership"
+    );
+    assert_eq!(leader.node.voters(), BTreeSet::from([1, 2, 4]));
+
+    write(&leader.node, KvCommand::set("k2", "v2")).await;
+    assert_eq!(
+        follower_read(&leader.node, &fresh.node, "k1").await,
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        follower_read(&leader.node, &fresh.node, "k2").await,
+        Some(b"v2".to_vec())
+    );
+
+    for serving in rebuilt {
+        serving.shutdown().await;
+    }
+    fresh.shutdown().await;
+}
+
+/// The replacement request is validated against the leader's own config: an id
+/// already in the voter set is an idempotent no-op, and an id the operator never
+/// configured is rejected before any membership change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replace_member_rejects_invalid_targets() {
+    let voters = test_peers();
+    let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
+
+    let mut nodes = Vec::new();
+    for peer in &voters {
+        let conf = test_conf(&voters, peer.id);
+        let kv_dir = Utils::test_sub_dir(format!("openraft-replace-kv-{}", Utils::rand_id()));
+        nodes.push(start_node_with(peer, &voters, rt.clone(), conf, kv_dir, true).await);
+    }
+    for node in nodes.iter().skip(1) {
+        node.run();
+    }
+    let leader_id = nodes[0].start(TIMEOUT).await.unwrap();
+    wait_all_see_leader(&nodes, leader_id, TIMEOUT).await;
+    let leader = nodes.iter().find(|node| node.id() == leader_id).unwrap();
+    leader.wait_leader_ready(TIMEOUT).await.unwrap();
+
+    let conf = test_conf(&voters, leader_id);
+    let client = test_factory(&conf, &voters, leader_id, rt.clone()).client(leader_id);
+
+    let existing = voters.iter().map(|p| p.id).find(|id| *id != leader_id).unwrap();
+    assert!(
+        !client.replace_member(existing).await.unwrap(),
+        "an existing voter must not be treated as a replacement"
+    );
+
+    let err = client
+        .replace_member(9)
+        .await
+        .expect_err("an unconfigured id must be rejected");
+    assert!(
+        err.to_string().contains("not in journal_addrs"),
+        "unexpected: {err}"
+    );
+
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+

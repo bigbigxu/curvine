@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use crate::{
 };
 use curvine_config::JournalConf;
 use curvine_core_error::err_ext;
+use openraft_core::async_runtime::WatchReceiver;
 use openraft_core::base::BoxFuture;
 use openraft_core::errors::{InitializeError, RaftError};
 use openraft_core::impls::ProgressResponder;
@@ -97,6 +98,38 @@ impl CompleteHandle {
         })?;
         Ok(result?.data)
     }
+}
+
+/// Add `new_id` as a learner, seed it up to the leader's log, then rewrite the
+/// voter set with `old_id` swapped out for it.
+///
+/// Shared by [`RaftNode::replace_member`] and the `ReplaceMember` RPC so the two
+/// cannot drift. Only a leader may run it. A reused id is unsafe: a wiped member
+/// replaying from empty can elect itself under a historical membership and split
+/// the group.
+pub(crate) async fn swap_voter<SM>(
+    raft: &LabRaft<SM>,
+    old_id: u64,
+    new_id: u64,
+    node: LabNode,
+) -> LabResult<()>
+where
+    SM: RaftStateMachine<Config>,
+{
+    if old_id == new_id {
+        return err_ext!(LabError::invalid("replace_member needs distinct ids"));
+    }
+    raft.add_learner(new_id, node, true).await?;
+    let mut voters: BTreeSet<u64> = raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .voter_ids()
+        .collect();
+    voters.remove(&old_id);
+    voters.insert(new_id);
+    raft.change_membership(voters, false).await?;
+    Ok(())
 }
 
 impl<LS, SM> RaftNode<LS, SM>
@@ -276,6 +309,22 @@ where
             commit_rx: Some(commit_rx),
             complete_rx: Some(complete_rx),
         })
+    }
+
+    /// Current voter ids.
+    pub fn voters(&self) -> BTreeSet<u64> {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .voter_ids()
+            .collect()
+    }
+
+    /// Replace voter `old_id` with the never-before-used `new_id` served at
+    /// `node`. See [`swap_voter`] for the shared kernel.
+    pub async fn replace_member(&self, old_id: u64, new_id: u64, node: LabNode) -> LabResult<()> {
+        swap_voter(&self.raft, old_id, new_id, node).await
     }
 
     pub fn metrics_watch(&self) -> WatchReceiverOf<Config, RaftMetrics<Config>> {

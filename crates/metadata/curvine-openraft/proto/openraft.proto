@@ -172,3 +172,11 @@ message ReportSnapshotRequestProto {
 message ReportSnapshotResponseProto {
     bool accepted = 1;
 }
+
+message ReplaceMemberRequestProto {
+    uint64 new_id = 1;
+}
+
+message ReplaceMemberResponseProto {
+    bool replaced = 1;
+}

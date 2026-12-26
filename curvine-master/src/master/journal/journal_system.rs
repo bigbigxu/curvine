@@ -369,11 +369,14 @@ impl JournalSystem {
             if !conf.journal.enable {
                 return err_box!("the openraft journal backend requires journal.enable=true");
             }
-            // Replacing a member means rewriting the group membership, which
-            // this backend does not implement yet.
-            if conf.journal.recover_from_peers.is_some() || recovery_marker {
+            // Replacing a lost member only preserves a majority if the group
+            // started with at least three voters.
+            if conf.journal.recover_from_peers == Some(local_id)
+                && conf.journal.journal_addrs.len() < 3
+            {
                 return err_box!(
-                    "member recovery is not implemented on the openraft journal backend"
+                    "openraft member recovery requires a healthy majority: \
+                     journal_addrs must list at least three voters"
                 );
             }
         }
@@ -483,7 +486,11 @@ impl JournalSystem {
                 };
                 Ok(journal.run().await?)
             }
-            Backend::OpenRaft(journal) => journal.start().await,
+            Backend::OpenRaft(journal) => {
+                let listener = journal.start().await?;
+                journal.self_heal_member().await?;
+                Ok(listener)
+            }
         }
     }
 

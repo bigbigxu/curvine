@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
+use crate::codec::{
+    FullSnapshot, LabCodec, ReplaceMemberRequest, ReplaceMemberResponse, ReportSnapshotRequest,
+    ReportSnapshotResponse,
+};
 use crate::rpc::RaftCode;
 use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, StoredSnapshot};
 use curvine_core_error::err_box;
@@ -108,6 +111,23 @@ impl RaftClient {
             )
             .await?;
         Ok(resp.accepted)
+    }
+}
+
+impl RaftClient {
+    /// Ask the target, which must be the current leader, to swap the lost voter
+    /// for the never-before-used `new_id`. Returns whether the membership was
+    /// rewritten, or `false` when `new_id` is already a voter.
+    pub async fn replace_member(&self, new_id: u64) -> LabResult<bool> {
+        let req = ReplaceMemberRequest { new_id };
+        let resp: ReplaceMemberResponse = self
+            .call(
+                RaftCode::ReplaceMember,
+                &req,
+                RPCOption::new(Duration::ZERO),
+            )
+            .await?;
+        Ok(resp.replaced)
     }
 }
 

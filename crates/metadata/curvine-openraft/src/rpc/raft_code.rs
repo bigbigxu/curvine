@@ -24,6 +24,7 @@ pub enum RaftCode {
     TransferLeader = 5,
     SnapshotDownload = 6,
     ReportSnapshot = 7,
+    ReplaceMember = 8,
 }
 
 impl From<i8> for RaftCode {
@@ -36,6 +37,7 @@ impl From<i8> for RaftCode {
             5 => Self::TransferLeader,
             6 => Self::SnapshotDownload,
             7 => Self::ReportSnapshot,
+            8 => Self::ReplaceMember,
             _ => Self::Unknown,
         }
     }

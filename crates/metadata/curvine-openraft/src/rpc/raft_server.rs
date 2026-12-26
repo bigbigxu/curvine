@@ -12,20 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
+use crate::codec::{
+    FullSnapshot, LabCodec, ReplaceMemberRequest, ReplaceMemberResponse, ReportSnapshotRequest,
+    ReportSnapshotResponse,
+};
+use crate::raft_node::swap_voter;
 use crate::rpc::{RaftClientFactory, RaftCode};
 use crate::snapshot::{
     SnapshotDirManager, SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler,
 };
-use crate::{Config, JournalConfExt, LabError, LabRaft, LabResult};
+use crate::{Config, JournalConfExt, LabError, LabNode, LabRaft, LabResult};
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_net::net::ConnState;
 use curvine_rpc::handler::{HandlerService, LimitConf, MessageHandler};
 use curvine_rpc::message::Message;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
+use openraft_core::async_runtime::WatchReceiver;
 use openraft_core::raft::{
     AppendEntriesRequest, StreamAppendError, StreamAppendResult, TransferLeaderRequest, VoteRequest,
 };
@@ -123,20 +129,27 @@ pub struct RaftHandler<SM: SnapshotReportHandler> {
 }
 
 impl<SM: SnapshotReportHandler> RaftHandler<SM> {
+    /// Reject unless this node is the current leader, pointing the caller at the
+    /// real leader when one is known.
+    async fn require_leader(&self) -> LabResult<()> {
+        if self.raft.is_leader() {
+            return Ok(());
+        }
+        if let Some(leader_id) = self.raft.current_leader().await {
+            if leader_id != self.node_id {
+                if let Some(node) = self.conf.get_group().nodes().get(&leader_id).cloned() {
+                    return Err(LabError::not_leader(leader_id, node));
+                }
+            }
+        }
+        Err(LabError::leader_not_ready())
+    }
+
     async fn handle_report_snapshot(
         &self,
         req: ReportSnapshotRequest,
     ) -> LabResult<ReportSnapshotResponse> {
-        if !self.raft.is_leader() {
-            if let Some(leader_id) = self.raft.current_leader().await {
-                if leader_id != self.node_id {
-                    if let Some(node) = self.conf.get_group().nodes().get(&leader_id).cloned() {
-                        return Err(LabError::not_leader(leader_id, node));
-                    }
-                }
-            }
-            return Err(LabError::leader_not_ready());
-        }
+        self.require_leader().await?;
 
         let snapshot = req.snapshot;
         let accepted = self
@@ -147,6 +160,52 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
             .await??;
 
         Ok(ReportSnapshotResponse { accepted })
+    }
+
+    /// Leader-only. Swap the single committed voter that left `journal_addrs`
+    /// for `new_id`, seeded as a learner before promotion.
+    ///
+    /// The leader must already carry the reassigned `journal_addrs`: that list
+    /// both addresses `new_id` and defines which committed voters are stale, so
+    /// the operator has to restart the survivors with the new config first.
+    async fn handle_replace_member(
+        &self,
+        req: ReplaceMemberRequest,
+    ) -> LabResult<ReplaceMemberResponse> {
+        self.require_leader().await?;
+
+        let new_id = req.new_id;
+        let voters: BTreeSet<u64> = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .voter_ids()
+            .collect();
+        if voters.contains(&new_id) {
+            return Ok(ReplaceMemberResponse { replaced: false });
+        }
+
+        let configured: BTreeSet<u64> = self.conf.journal_addrs.iter().map(|p| p.id).collect();
+        let Some(peer) = self.conf.journal_addrs.iter().find(|p| p.id == new_id) else {
+            return err_box!("replace member: node {} is not in journal_addrs", new_id);
+        };
+        let stale: Vec<u64> = voters
+            .iter()
+            .copied()
+            .filter(|id| !configured.contains(id))
+            .collect();
+        if stale.len() != 1 {
+            return err_box!(
+                "replace member: expected exactly one stale voter, found {}",
+                stale.len()
+            );
+        }
+        let old_id = stale[0];
+        let node = LabNode::new(peer.hostname.clone(), peer.port as u32);
+
+        swap_voter(&self.raft, old_id, new_id, node).await?;
+        Ok(ReplaceMemberResponse { replaced: true })
     }
 }
 
@@ -229,6 +288,11 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
             RaftCode::ReportSnapshot => {
                 let req = ReportSnapshotRequest::decode(header)?;
                 self.handle_report_snapshot(req).await?.encode()?
+            }
+
+            RaftCode::ReplaceMember => {
+                let req = ReplaceMemberRequest::decode(header)?;
+                self.handle_replace_member(req).await?.encode()?
             }
 
             RaftCode::Unknown => {

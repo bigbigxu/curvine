@@ -30,6 +30,10 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::AtomicBool;
 use log::warn;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
+
+const RECOVER_TIMEOUT_SECS: u64 = 60;
+const RECOVER_RETRY_INTERVAL_MS: u64 = 500;
 
 #[derive(Clone)]
 pub struct OpenRaftShutdown {
@@ -497,9 +501,53 @@ impl OpenRaftJournal {
         server.wait_running().await?;
 
         self.node.run();
-        self.node.initialize().await?;
+        // A recovering id must join the existing group through the leader
+        // instead of founding a fresh one, so it never runs initialize().
+        if self.conf.recover_from_peers != Some(self.node.id()) {
+            self.node.initialize().await?;
+        }
 
         Ok(self.state_listener())
+    }
+
+    /// Config-driven startup self-heal. When `recover_from_peers` names this
+    /// node it is a brand-new id taking over a slot held by a lost member, so
+    /// it asks the current leader to swap the lost voter for this id. Peers are
+    /// retried while the leader is still being elected.
+    ///
+    /// The deadline bounds how long the retry loop waits for a leader to appear;
+    /// a single `replace_member` carries its own RPC timeouts and is not
+    /// interrupted by it.
+    pub(crate) async fn self_heal_member(&self) -> FsResult<()> {
+        let self_id = self.node.id();
+        if self.conf.recover_from_peers != Some(self_id) {
+            return Ok(());
+        }
+
+        let peers: Vec<u64> = self.conf.journal_addrs.iter().map(|peer| peer.id).collect();
+        if !peers.contains(&self_id) {
+            return err_box!("recovering node {} is absent from journal_addrs", self_id);
+        }
+
+        let deadline = StdInstant::now() + Duration::from_secs(RECOVER_TIMEOUT_SECS);
+        let mut last = String::from("no peer answered");
+        loop {
+            for target in peers.iter().copied().filter(|id| *id != self_id) {
+                match self.factory.client(target).replace_member(self_id).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e.to_string(),
+                }
+            }
+            if StdInstant::now() >= deadline {
+                return err_box!(
+                    "member recovery for node {} timed out after {}s: {}",
+                    self_id,
+                    RECOVER_TIMEOUT_SECS,
+                    last
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(RECOVER_RETRY_INTERVAL_MS)).await;
+        }
     }
 
     pub(crate) fn shutdown_handle(&self) -> OpenRaftShutdown {
