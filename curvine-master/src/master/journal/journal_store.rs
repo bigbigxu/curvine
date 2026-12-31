@@ -58,6 +58,34 @@ impl JournalStore {
             },
         }
     }
+
+    /// Read a contiguous page starting at `start`, stopping at `end` or the first hole.
+    pub(crate) async fn entries_page(&self, start: u64, end: u64) -> CommonResult<Vec<Entry>> {
+        if start == 0 || start > end {
+            return Ok(Vec::new());
+        }
+        match self {
+            JournalStore::RaftRs(store) => match store.scan_entries(start, end.saturating_add(1)) {
+                Ok(entries) => {
+                    let mut page = Vec::new();
+                    let mut expected = start;
+                    for entry in entries {
+                        if entry.index != expected {
+                            break;
+                        }
+                        page.push(entry);
+                        expected = expected.saturating_add(1);
+                    }
+                    Ok(page)
+                }
+                Err(e) => err_box!("cannot scan journal entries {}..={}: {}", start, end, e),
+            },
+            JournalStore::OpenRaft(store, _) => match store.entries_page(start, end).await {
+                Ok(entries) => Ok(entries.into_iter().map(to_raft_entry).collect()),
+                Err(e) => err_box!("cannot read journal entries {}..={}: {}", start, end, e),
+            },
+        }
+    }
 }
 
 /// An openraft entry as the raft-rs entry the replay path reads.

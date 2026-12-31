@@ -32,14 +32,15 @@ use openraft_core::vote::RaftVote;
 
 use crate::codec::{
     transfer_leader_error_proto, AppendEntriesRequestProto, AppendEntriesResponseProto,
-    AppendErrorProto, EntryPayloadProto, EntryProto, FullSnapshotRequestProto, LeaderIdProto,
-    LogIdProto, MembershipConfig, MembershipNode, MembershipProto, ReportSnapshotRequest,
-    ReportSnapshotRequestProto, ReportSnapshotResponse, ReportSnapshotResponseProto,
-    ReplaceMemberRequest, ReplaceMemberRequestProto, ReplaceMemberResponse,
-    ReplaceMemberResponseProto, SnapshotDataProto, SnapshotFileInfoProto, SnapshotFileListProto,
-    SnapshotMetaProto, SnapshotProto, SnapshotResponseProto, StoredMembershipProto,
-    TransferLeaderErrorProto, TransferLeaderRequestProto, TransferLeaderResponseProto, VoteProto,
-    VoteRequestProto, VoteResponseProto,
+    AppendErrorProto, EntryPayloadProto, EntryProto, FetchLogEntriesRequest,
+    FetchLogEntriesRequestProto, FetchLogEntriesResponse, FetchLogEntriesResponseProto,
+    FullSnapshotRequestProto, LeaderIdProto, LogIdProto, MembershipConfig, MembershipNode,
+    MembershipProto, ReplaceMemberRequest, ReplaceMemberRequestProto, ReplaceMemberResponse,
+    ReplaceMemberResponseProto, ReportSnapshotRequest, ReportSnapshotRequestProto,
+    ReportSnapshotResponse, ReportSnapshotResponseProto, SnapshotDataProto, SnapshotFileInfoProto,
+    SnapshotFileListProto, SnapshotMetaProto, SnapshotProto, SnapshotResponseProto,
+    StoredMembershipProto, TransferLeaderErrorProto, TransferLeaderRequestProto,
+    TransferLeaderResponseProto, VoteProto, VoteRequestProto, VoteResponseProto,
 };
 use crate::types::LabCommand;
 use crate::types::LabNode;
@@ -636,6 +637,43 @@ impl ProtoUtils {
             replaced: proto.replaced,
         })
     }
+
+    pub fn fetch_log_entries_request_to_proto(
+        req: &FetchLogEntriesRequest,
+    ) -> FetchLogEntriesRequestProto {
+        FetchLogEntriesRequestProto {
+            start_index: req.start_index,
+            end_index: req.end_index,
+        }
+    }
+
+    pub fn fetch_log_entries_request_from_proto(
+        proto: FetchLogEntriesRequestProto,
+    ) -> LabResult<FetchLogEntriesRequest> {
+        Ok(FetchLogEntriesRequest {
+            start_index: proto.start_index,
+            end_index: proto.end_index,
+        })
+    }
+
+    pub fn fetch_log_entries_response_to_proto(
+        resp: &FetchLogEntriesResponse,
+    ) -> FetchLogEntriesResponseProto {
+        FetchLogEntriesResponseProto {
+            entries: resp.entries.iter().map(Self::entry_to_proto).collect(),
+        }
+    }
+
+    pub fn fetch_log_entries_response_from_proto(
+        proto: FetchLogEntriesResponseProto,
+    ) -> LabResult<FetchLogEntriesResponse> {
+        let entries = proto
+            .entries
+            .into_iter()
+            .map(Self::entry_from_proto)
+            .collect::<LabResult<Vec<_>>>()?;
+        Ok(FetchLogEntriesResponse { entries })
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +786,35 @@ mod tests {
             .unwrap();
             assert_eq!(back.accepted, accepted);
         }
+    }
+
+    #[test]
+    fn fetch_log_entries_round_trip() {
+        let req = FetchLogEntriesRequest {
+            start_index: 3,
+            end_index: 8,
+        };
+        let back = ProtoUtils::fetch_log_entries_request_from_proto(
+            ProtoUtils::fetch_log_entries_request_to_proto(&req),
+        )
+        .unwrap();
+        assert_eq!(back.start_index, 3);
+        assert_eq!(back.end_index, 8);
+
+        let resp = FetchLogEntriesResponse {
+            entries: vec![
+                <Entry as RaftEntry>::new(log_id(1, 3), EntryPayload::Blank),
+                <Entry as RaftEntry>::new(
+                    log_id(2, 4),
+                    EntryPayload::Normal(LabCommand::new(b"a".to_vec())),
+                ),
+            ],
+        };
+        let back = ProtoUtils::fetch_log_entries_response_from_proto(
+            ProtoUtils::fetch_log_entries_response_to_proto(&resp),
+        )
+        .unwrap();
+        assert_eq!(back.entries, resp.entries);
     }
 
     #[test]

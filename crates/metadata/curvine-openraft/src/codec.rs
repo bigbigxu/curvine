@@ -269,3 +269,36 @@ impl LabCodec for ReplaceMemberResponse {
         ProtoUtils::replace_member_response_from_proto(proto)
     }
 }
+
+pub struct FetchLogEntriesRequest {
+    pub start_index: u64,
+    pub end_index: u64,
+}
+
+pub struct FetchLogEntriesResponse {
+    pub entries: Vec<Entry>,
+}
+
+impl LabCodec for FetchLogEntriesRequest {
+    type Proto = FetchLogEntriesRequestProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::fetch_log_entries_request_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::fetch_log_entries_request_from_proto(proto)
+    }
+}
+
+impl LabCodec for FetchLogEntriesResponse {
+    type Proto = FetchLogEntriesResponseProto;
+
+    fn to_proto(&self) -> Self::Proto {
+        ProtoUtils::fetch_log_entries_response_to_proto(self)
+    }
+
+    fn from_proto(proto: Self::Proto) -> LabResult<Self> {
+        ProtoUtils::fetch_log_entries_response_from_proto(proto)
+    }
+}

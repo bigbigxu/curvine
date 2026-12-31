@@ -154,7 +154,7 @@ impl JournalLoader {
             transfer,
             fs_dir.clone(),
             conf,
-            JournalStore::RaftRs(log_store.clone()),
+            UfsLogReader::new(JournalStore::RaftRs(log_store.clone())),
             journal_writer.clone(),
             applier.clone(),
         )?;
@@ -1767,6 +1767,18 @@ mod tests {
         let loader = js.journal_loader();
         let rt = conf.journal.create_runtime();
 
+        let ufs_uri = format!("file://{}", root.join("ufs").display()).replace('\\', "/");
+        let info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build()
+            .to_info(1, "/mnt", &ufs_uri);
+        loader.apply_entry(JournalEntry::Mount(MountEntry {
+            op_id: 0,
+            rpc_id: 0,
+            info,
+        }))?;
+
         // Entry 1 is the hole; entry 2 is on disk behind it.
         loader.log_store.set_entries(&[valid_entry(2, 5)])?;
         loader.fsm_state()?.applied = AppliedIndex {
@@ -1784,6 +1796,29 @@ mod tests {
             error
         );
         assert_eq!(loader.get_fsm_state().ufs_applied.index, 0);
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ufs_replayer_skips_missing_entries_without_fs_mode() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-no-fs-mode", true);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        loader.log_store.set_entries(&[valid_entry(2, 5)])?;
+        loader.fsm_state()?.applied = AppliedIndex {
+            term: 5,
+            index: 2,
+            ..Default::default()
+        };
+
+        rt.block_on(loader.ufs_loader.drain_replay_for_test())?;
+        assert_eq!(loader.get_fsm_state().ufs_applied.index, 2);
 
         drop(loader);
         js.shutdown();
@@ -2555,5 +2590,259 @@ mod tests {
         let _ = FileUtils::delete_path(&clean_dir, true);
         let _ = FileUtils::delete_path(&gap_dir, true);
         Ok(())
+    }
+
+    mod openraft_gap_fill_e2e {
+        use std::fs;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use crate::common::UfsFactory;
+        use crate::master::journal::openraft::{LogGapFetcher, OpenRaftMetrics};
+        use crate::master::journal::{
+            master_transfer_client, JournalApplier, JournalStore, JournalSystem, JournalWriter,
+            MountEntry, UfsLoader, UfsLogReader,
+        };
+        use curvine_config::{JournalBackend, JournalConf, RaftPeer};
+        use curvine_error::FsResult;
+        use curvine_model::{AccessMode, MountOptions, WriteType};
+        use curvine_net::net::NetUtils;
+        use curvine_openraft::log::{LogStorage, RocksLogStorage as OpenRaftLogStorage};
+        use curvine_openraft::openraft_core::entry::{EntryPayload, RaftEntry};
+        use curvine_openraft::openraft_core::storage::{IOFlushed, RaftLogStorage};
+        use curvine_openraft::openraft_core::type_config::alias::{
+            LeaderIdOf, SnapshotMetaOf, StoredMembershipOf,
+        };
+        use curvine_openraft::openraft_core::vote::RaftLeaderId;
+        use curvine_openraft::rpc::{RaftClientFactory, RaftServer};
+        use curvine_openraft::snapshot::SnapshotDirManager;
+        use curvine_openraft::state_machine::KVStateMachine;
+        use curvine_openraft::{
+            Config, Entry as OpenRaftEntry, JournalConfExt as OpenRaftJournalConfExt, LabCommand,
+            LogId, RaftNode, SnapshotData as OpenRaftSnapshotData, SnapshotFileList, StoredSnapshot,
+        };
+        use curvine_raft::proto::raft::{AppliedIndex, FsmState};
+        use curvine_rocksdb::{DBConf, DBEngine};
+        use curvine_rpc::handler::LimitConf;
+        use curvine_runtime::runtime::RpcRuntime;
+
+        fn openraft_peer_conf(
+            root: &std::path::Path,
+            name: &str,
+            peer: &RaftPeer,
+            peers: Vec<RaftPeer>,
+        ) -> JournalConf {
+            JournalConf {
+                hostname: peer.hostname.clone(),
+                rpc_port: peer.port,
+                journal_addrs: peers,
+                journal_dir: root
+                    .join(format!("{name}-journal"))
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+                backend: JournalBackend::OpenRaft,
+                openraft_election_timeout_min_ms: 1_000,
+                openraft_election_timeout_max_ms: 2_000,
+                openraft_heartbeat_interval_ms: 250,
+                openraft_heartbeat_min_interval_ms: 500,
+                openraft_max_in_snapshot_log_to_keep: 0,
+                openraft_purge_batch_size: 1,
+                snapshot_read_chunk_size: 1024,
+                snapshot_download_parallel: 2,
+                ..JournalConf::with_test()
+            }
+        }
+
+        fn snapshot(index: u64, node_id: u64, ufs_index: u64) -> StoredSnapshot {
+            let leader = <LeaderIdOf<Config> as RaftLeaderId>::new(1, 1);
+            StoredSnapshot {
+                meta: SnapshotMetaOf::<Config> {
+                    last_log_id: Some(LogId::new(leader, index)),
+                    last_membership: StoredMembershipOf::<Config>::default(),
+                },
+                data: OpenRaftSnapshotData {
+                    node_id,
+                    files_data: SnapshotFileList {
+                        dir: format!("ck-{index}"),
+                        files: vec![],
+                    },
+                    ufs_applied: Some(LogId::new(leader, ufs_index)),
+                    op_id: 0,
+                },
+            }
+        }
+
+        fn replay_gap_from_peer(window: usize) -> FsResult<()> {
+            let (conf, root) = super::ignore_reply_error_conf(
+                &format!("openraft-gapfill-{window}"),
+                true,
+            );
+            let js = JournalSystem::from_conf(&conf)?;
+            let rt = conf.journal.create_runtime();
+
+            let peer_port = NetUtils::hold_available_port();
+            let requester_port = NetUtils::hold_available_port();
+            let peer_ref = RaftPeer::new(1, "127.0.0.1", peer_port);
+            let requester_ref = RaftPeer::new(2, "127.0.0.1", requester_port);
+            let peers = vec![peer_ref.clone(), requester_ref.clone()];
+            let peer_conf =
+                Arc::new(openraft_peer_conf(&root, "peer", &peer_ref, peers.clone()));
+            let mut requester_conf =
+                openraft_peer_conf(&root, "requester", &requester_ref, peers);
+            requester_conf.enable = false;
+            requester_conf.ufs_replay_window = window;
+            let requester_conf = Arc::new(requester_conf);
+
+            let peer_storage =
+                OpenRaftLogStorage::new(peer_conf.db_conf(), true)?.with_node_id(1);
+            let peer_kv_dir = root.join("peer-kv");
+            std::fs::create_dir_all(&peer_kv_dir).unwrap();
+            let peer_db = DBEngine::new(DBConf::new(peer_kv_dir.to_str().unwrap()), true).unwrap();
+            let peer_sm = KVStateMachine::new(peer_db, peer_storage.clone(), 1);
+            let peer_factory = RaftClientFactory::new(
+                rt.clone(),
+                peer_conf.new_client_conf(),
+                OpenRaftJournalConfExt::get_group(peer_conf.as_ref()),
+            )?
+            .with_source_node_id(1);
+
+            let result: FsResult<()> = rt.block_on(async {
+                let peer_node = RaftNode::build(
+                    peer_conf.clone(),
+                    peer_storage,
+                    peer_sm,
+                    peer_factory.clone(),
+                )
+                .await?;
+                let (mut listener, stop) = RaftServer::new(
+                    peer_node.id(),
+                    peer_node.raft().clone(),
+                    peer_node.log_storage().clone(),
+                    peer_factory.clone(),
+                    SnapshotDirManager::new(),
+                    peer_conf.clone(),
+                    LimitConf::new(64, 1024),
+                )
+                .start_with_stop();
+                listener.wait_startup().await.unwrap();
+
+                let leader = <LeaderIdOf<Config> as RaftLeaderId>::new(1, 1);
+                let entries: Vec<OpenRaftEntry> = (1..=1005)
+                    .map(|index| {
+                        let command = super::valid_entry(index, 1).data;
+                        <OpenRaftEntry as RaftEntry>::new(
+                            LogId::new(leader, index),
+                            EntryPayload::Normal(LabCommand::new(command)),
+                        )
+                    })
+                    .collect();
+                let mut peer_storage = peer_node.log_storage().clone();
+                peer_storage
+                    .append(entries.clone(), IOFlushed::noop())
+                    .await?;
+                peer_storage.save_snapshot(snapshot(1005, 1, 1)).await?;
+                peer_storage.purge(LogId::new(leader, 1005)).await?;
+
+                let mut requester_storage =
+                    OpenRaftLogStorage::new(requester_conf.db_conf(), true)?.with_node_id(2);
+                requester_storage
+                    .save_snapshot(snapshot(1005, 2, 1))
+                    .await?;
+                requester_storage.purge(LogId::new(leader, 1005)).await?;
+                assert!(requester_storage.entry_at_retained(2).await?.is_none());
+
+                let fsm_state = Arc::new(Mutex::new(FsmState {
+                    applied: AppliedIndex {
+                        term: 1,
+                        index: 1005,
+                        ..Default::default()
+                    },
+                    ufs_applied: AppliedIndex {
+                        term: 1,
+                        index: 1,
+                        ..Default::default()
+                    },
+                }));
+                let fs_dir = js.fs().fs_dir.clone();
+                let mount_manager = js.mount_manager();
+                let applier =
+                    JournalApplier::new(fs_dir.clone(), mount_manager.clone(), fsm_state.clone())?;
+                let ufs_uri =
+                    format!("file://{}", root.join("ufs").display()).replace('\\', "/");
+                let info = MountOptions::builder()
+                    .write_type(WriteType::FsMode)
+                    .access_mode(AccessMode::ReadWrite)
+                    .build()
+                    .to_info(1, "/mnt", &ufs_uri);
+                applier.mount(MountEntry {
+                    op_id: 0,
+                    rpc_id: 0,
+                    info,
+                })?;
+                let writer = Arc::new(JournalWriter::new(requester_conf.as_ref())?);
+                let requester_factory = RaftClientFactory::new(
+                    rt.clone(),
+                    requester_conf.new_client_conf(),
+                    OpenRaftJournalConfExt::get_group(requester_conf.as_ref()),
+                )?
+                .with_source_node_id(2);
+                let gap_fetcher = LogGapFetcher::new(
+                    2,
+                    requester_storage.clone(),
+                    requester_factory,
+                    requester_conf.as_ref(),
+                );
+                let store = JournalStore::OpenRaft(
+                    requester_storage.clone(),
+                    OpenRaftMetrics::new(peer_node.metrics_watch()),
+                );
+                let log_reader = UfsLogReader::with_gap_fetcher(store, gap_fetcher);
+                let loader = UfsLoader::new(
+                    mount_manager,
+                    Arc::new(UfsFactory::with_rt(&conf.client, rt.clone())),
+                    master_transfer_client(&conf, rt.clone())?,
+                    fs_dir,
+                    requester_conf.as_ref(),
+                    log_reader,
+                    writer,
+                    applier,
+                )?;
+
+                if window > 1 {
+                    loader.drain_windowed_for_test().await?;
+                } else {
+                    loader.drain_replay_for_test().await?;
+                }
+                let state = fsm_state.lock().unwrap().clone();
+                assert_eq!(state.ufs_applied.index, 1005);
+                assert_eq!(state.applied.index, 1005);
+                for index in 2..=1005 {
+                    assert_eq!(
+                        requester_storage.entry_at_retained(index).await?,
+                        Some(entries[(index - 1) as usize].clone())
+                    );
+                }
+
+                drop(loader);
+                stop.notify_one();
+                listener.wait_stop().await.unwrap();
+                peer_node.shutdown().await.unwrap();
+                drop(peer_node);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            });
+            drop(rt);
+            js.shutdown();
+            let _ = fs::remove_dir_all(&root);
+            result
+        }
+
+        #[test]
+        fn openraft_ufs_replay_refills_a_purged_gap_from_a_peer_over_rpc() -> FsResult<()> {
+            replay_gap_from_peer(1)?;
+            replay_gap_from_peer(4)?;
+            Ok(())
+        }
     }
 }

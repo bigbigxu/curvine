@@ -22,8 +22,10 @@ mod snapshot_policy;
 pub(crate) use self::snapshot_policy::SnapshotPolicy;
 
 mod journal_recorder;
+mod log_gap_fetcher;
 mod openraft_journal;
 mod openraft_metrics;
 
+pub use self::log_gap_fetcher::LogGapFetcher;
 pub use self::openraft_journal::{OpenRaftJournal, OpenRaftShutdown};
 pub use self::openraft_metrics::OpenRaftMetrics;

@@ -1,11 +1,12 @@
 use super::journal_recorder::JournalRecorder;
+use super::log_gap_fetcher::LogGapFetcher;
 use super::openraft_metrics::OpenRaftMetrics;
 use crate::common::UfsFactory;
 use crate::master::journal::openraft::{JournalStateMachine, SenderTask as OpenRaftSenderTask};
 use crate::master::journal::ufs_loader::master_transfer_client;
 use crate::master::journal::{
     JournalApplier, JournalBatch, JournalConfirm, JournalEntry, JournalStore, JournalWriter,
-    UfsLoader,
+    UfsLoader, UfsLogReader,
 };
 use crate::master::{Master, MountManager, SyncFsDir};
 use crate::MasterMonitor;
@@ -429,16 +430,26 @@ impl OpenRaftJournal {
             .expect("journal writer must have a receiver");
 
         let confirm = journal_writer.clone_confirm();
+        let gap_fetcher = LogGapFetcher::new(
+            node.id(),
+            node.log_storage().clone(),
+            factory.clone(),
+            journal_conf.as_ref(),
+        );
+        let log_reader = UfsLogReader::with_gap_fetcher(
+            JournalStore::OpenRaft(
+                node.log_storage().clone(),
+                OpenRaftMetrics::new(node.metrics_watch()),
+            ),
+            gap_fetcher,
+        );
         let ufs_loader = UfsLoader::new(
             mount_manager,
             Arc::new(UfsFactory::with_rt(&conf.client, rt.clone())),
             master_transfer_client(conf, rt.clone())?,
             fs_dir.clone(),
             &journal_conf,
-            JournalStore::OpenRaft(
-                node.log_storage().clone(),
-                OpenRaftMetrics::new(node.metrics_watch()),
-            ),
+            log_reader,
             journal_writer,
             applier,
         )?;
@@ -491,6 +502,7 @@ impl OpenRaftJournal {
         let (mut server, _stop) = RaftServer::new(
             self.node.id(),
             self.node.raft().clone(),
+            self.node.log_storage().clone(),
             self.factory.clone(),
             self.snapshot_dirs.clone(),
             self.conf.clone(),

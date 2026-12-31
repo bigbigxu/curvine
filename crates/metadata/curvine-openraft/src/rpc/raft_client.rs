@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use crate::codec::{
-    FullSnapshot, LabCodec, ReplaceMemberRequest, ReplaceMemberResponse, ReportSnapshotRequest,
-    ReportSnapshotResponse,
+    FetchLogEntriesRequest, FetchLogEntriesResponse, FullSnapshot, LabCodec, ReplaceMemberRequest,
+    ReplaceMemberResponse, ReportSnapshotRequest, ReportSnapshotResponse,
 };
 use crate::rpc::RaftCode;
-use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, StoredSnapshot};
-use curvine_core_error::err_box;
+use crate::{Config, Entry, LabError, LabGroup, LabNode, LabResult, SnapshotData, StoredSnapshot};
 use curvine_net::net::NodeAddr;
 use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
 use curvine_rpc::message::Builder;
@@ -91,9 +90,9 @@ impl RaftClient {
         }
         let response = result.map_err(|(_, e)| e)?;
 
-        let Some(header) = response.header else {
-            return err_box!("raft rpc response header is missing");
-        };
+        // A successful response whose protobuf payload is empty (for example an
+        // empty FetchLogEntriesResponse) travels with a zero-length header.
+        let header = response.header.unwrap_or_default();
         Rep::decode(&header)
     }
 }
@@ -128,6 +127,25 @@ impl RaftClient {
             )
             .await?;
         Ok(resp.replaced)
+    }
+
+    pub async fn fetch_log_entries(
+        &self,
+        start_index: u64,
+        end_index: u64,
+    ) -> LabResult<Vec<Entry>> {
+        let req = FetchLogEntriesRequest {
+            start_index,
+            end_index,
+        };
+        let resp: FetchLogEntriesResponse = self
+            .call(
+                RaftCode::FetchLogEntries,
+                &req,
+                RPCOption::new(Duration::ZERO),
+            )
+            .await?;
+        Ok(resp.entries)
     }
 }
 

@@ -14,8 +14,8 @@
 
 use crate::common::UfsFactory;
 use crate::master::journal::{
-    CompleteFileEntry, DeleteEntry, JournalApplier, JournalBatch, JournalEntry, JournalStore,
-    JournalWriter, MkdirEntry, ReleaseWriterEntry, RenameEntry,
+    CompleteFileEntry, DeleteEntry, JournalApplier, JournalBatch, JournalEntry, JournalWriter,
+    MkdirEntry, ReleaseWriterEntry, RenameEntry, UfsLogReader,
 };
 use crate::master::meta::inode::InodeDir;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
@@ -101,8 +101,8 @@ pub struct UfsLoader {
     /// no signal that can be missed.
     stopped: Arc<AtomicBool>,
     /// The log is the work queue: `(ufs_applied, applied]` needs its UFS side
-    /// effects, and this worker reads it directly instead of buffering entries.
-    log_store: JournalStore,
+    /// effects, and this worker reads it through the paged reader.
+    log_reader: UfsLogReader,
     journal_writer: Arc<JournalWriter>,
     applier: JournalApplier,
     retry_interval: Duration,
@@ -245,7 +245,7 @@ impl UfsLoader {
         transfer: TransferClient,
         fs_dir: SyncFsDir,
         conf: &JournalConf,
-        log_store: JournalStore,
+        log_reader: UfsLogReader,
         journal_writer: Arc<JournalWriter>,
         applier: JournalApplier,
     ) -> CommonResult<Self> {
@@ -278,7 +278,7 @@ impl UfsLoader {
             copy_timeout,
             is_leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
-            log_store,
+            log_reader,
             journal_writer,
             applier,
             retry_interval: Duration::from_secs(conf.retry_interval_secs),
@@ -351,13 +351,16 @@ impl UfsLoader {
         if from >= to {
             return self.idle().await;
         }
+        if self.advance_without_fs_mode() {
+            return true;
+        }
 
         // Exactly one entry per cycle. `scan_entries` silently skips a missing
         // key, so a wider window could advance `ufs_applied` past side effects
         // that never ran; a single index makes the hole impossible to miss, and
         // losing leadership then abandons at most one entry.
         let next = from + 1;
-        let entry = match self.log_store.entry_at(next).await {
+        let entry = match self.log_reader.entry_at(next, to).await {
             Ok(Some(entry)) if entry.index == next => entry,
             Ok(_) => {
                 self.report_gap(from, next);
@@ -365,7 +368,7 @@ impl UfsLoader {
             }
             Err(e) => {
                 error!(
-                    "ufs replay: scanning journal entry {} failed, retrying: {}",
+                    "ufs replay: reading journal entry {} failed, retrying: {}",
                     next, e
                 );
                 return self.sleep_or_stop().await;
@@ -422,6 +425,9 @@ impl UfsLoader {
             self.clear_window_state();
             return self.idle().await;
         }
+        if self.advance_without_fs_mode() {
+            return true;
+        }
 
         let mut next = from + 1;
         let mut entries: Vec<Entry> = Vec::new();
@@ -437,7 +443,7 @@ impl UfsLoader {
                 continue;
             }
 
-            let entry = match self.log_store.entry_at(next).await {
+            let entry = match self.log_reader.entry_at(next, to).await {
                 Ok(Some(entry)) if entry.index == next => entry,
                 Ok(_) => {
                     // A hole in front of readable entries: stop in front of it, as
@@ -451,7 +457,7 @@ impl UfsLoader {
                 Err(e) => {
                     self.note_replay_failure();
                     warn!(
-                        "ufs replay: scanning journal entry {} failed, retrying: {}",
+                        "ufs replay: reading journal entry {} failed, retrying: {}",
                         next, e
                     );
                     return self.sleep_or_stop().await;
@@ -653,7 +659,7 @@ impl UfsLoader {
                 if !self.cycle_windowed().await {
                     return err_box!("ufs replay stopped before draining ({}, {}]", from, to);
                 }
-                if self.replay_range()?.0 == from {
+                if self.replay_range()?.0 == from && !self.has_entry(from + 1).await {
                     return err_box!(
                         "ufs replay made no progress at index {}, owes ({}, {}]",
                         from,
@@ -684,7 +690,7 @@ impl UfsLoader {
                 if !self.cycle().await {
                     return err_box!("ufs replay stopped before draining ({}, {}]", from, to);
                 }
-                if self.replay_range()?.0 == from {
+                if self.replay_range()?.0 == from && !self.has_entry(from + 1).await {
                     return err_box!(
                         "ufs replay made no progress at index {}, owes ({}, {}]",
                         from,
@@ -721,6 +727,37 @@ impl UfsLoader {
     fn clear_progress(&self) {
         self.publish_ufs(UFS_PENDING, 0);
         self.publish_ufs(UFS_STALLED, 0);
+    }
+
+    async fn has_entry(&self, index: u64) -> bool {
+        self.log_reader.has_entry(index).await
+    }
+
+    /// Without an fs_mode mount no owed entry has a UFS side effect, so the
+    /// watermark advances straight to `applied` without reading the log.
+    fn advance_without_fs_mode(&self) -> bool {
+        let Ok(state) = self.applier.fsm_state_snapshot() else {
+            return false;
+        };
+        if state.applied.index <= state.ufs_applied.index {
+            return false;
+        }
+        if self.mount_manager.has_fs_mode_mount() {
+            return false;
+        }
+        if let Err(e) = self.advance(state.applied) {
+            warn!(
+                "ufs replay: advancing ufs_applied without an fs_mode mount failed: {}",
+                e
+            );
+            return false;
+        }
+        // A marker is itself a journal entry, so writing one here would leave a
+        // fresh owed entry and loop; the next snapshot carries this watermark.
+        self.clear_window_state();
+        self.clear_stall();
+        self.publish_ufs(UFS_PENDING, 0);
+        true
     }
 
     fn report_gap(&self, from: u64, next: u64) {

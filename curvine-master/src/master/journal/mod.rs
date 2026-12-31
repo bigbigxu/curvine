@@ -27,6 +27,9 @@ pub use self::entry::*;
 mod journal_store;
 pub use self::journal_store::JournalStore;
 
+mod ufs_log_reader;
+pub use self::ufs_log_reader::UfsLogReader;
+
 mod journal_system;
 pub use self::journal_system::{JournalShutdown, JournalSystem};
 

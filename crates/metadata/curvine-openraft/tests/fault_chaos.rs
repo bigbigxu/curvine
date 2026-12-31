@@ -93,13 +93,14 @@ async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> Te
     let db = DBEngine::new(DBConf::new(kv_dir), true).unwrap();
     let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
 
-    let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
+    let node = RaftNode::build(conf.clone(), log_storage.clone(), sm, factory.clone())
         .await
         .unwrap();
 
     let mut listener = RaftServer::new(
         node.id(),
         node.raft().clone(),
+        log_storage,
         factory,
         SnapshotDirManager::new(),
         conf,

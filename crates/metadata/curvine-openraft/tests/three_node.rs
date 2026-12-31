@@ -22,14 +22,20 @@ use curvine_openraft::log::{LogStorage, RocksLogStorage};
 use curvine_openraft::rpc::{RaftClientFactory, RaftServer};
 use curvine_openraft::snapshot::SnapshotDirManager;
 use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
-use curvine_openraft::{LabError, LabGroup, LabNode, LabResponse, RaftNode, StoredSnapshot};
+use curvine_openraft::{
+    Config, Entry, LabError, LabGroup, LabNode, LabResponse, LogId, RaftNode, SnapshotData,
+    SnapshotFileList, StoredSnapshot,
+};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_rpc::handler::LimitConf;
 use curvine_rpc::server::ServerStateListener;
 use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
 use curvine_runtime::runtime::Runtime;
-use openraft_core::storage::RaftLogStorage;
+use openraft_core::entry::{EntryPayload, RaftEntry};
+use openraft_core::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
+use openraft_core::type_config::alias::{LeaderIdOf, SnapshotMetaOf, StoredMembershipOf};
 use openraft_core::type_config::async_runtime::WatchReceiver;
+use openraft_core::vote::RaftLeaderId;
 use openraft_core::{ReadPolicy, ServerState};
 use tokio::sync::Notify;
 
@@ -101,13 +107,14 @@ async fn start_node_with(
     let db = DBEngine::new(DBConf::new(kv_dir.as_str()), format).unwrap();
     let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
 
-    let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
+    let node = RaftNode::build(conf.clone(), log_storage.clone(), sm, factory.clone())
         .await
         .unwrap();
 
     let mut listener = RaftServer::new(
         node.id(),
         node.raft().clone(),
+        log_storage,
         factory,
         SnapshotDirManager::new(),
         conf,
@@ -169,13 +176,14 @@ async fn start_serving(
     let db = DBEngine::new(DBConf::new(kv_dir.as_str()), format).unwrap();
     let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
 
-    let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
+    let node = RaftNode::build(conf.clone(), log_storage.clone(), sm, factory.clone())
         .await
         .unwrap();
 
     let (mut listener, stop) = RaftServer::new(
         node.id(),
         node.raft().clone(),
+        log_storage,
         factory,
         SnapshotDirManager::new(),
         conf,
@@ -533,6 +541,74 @@ async fn leader_transfer_moves_leadership_and_keeps_data() {
     for node in nodes {
         node.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_log_entries_serves_retained_entries_below_the_purge_floor() {
+    let peers = vec![RaftPeer::new(
+        1,
+        "127.0.0.1",
+        NetUtils::hold_available_port(),
+    )];
+    let conf = test_conf(&peers, 1);
+    let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
+    let factory = test_factory(&conf, &peers, 1, rt.clone());
+    let kv_dir = Utils::test_sub_dir(format!("openraft-fetch-retained-kv-{}", Utils::rand_id()));
+    let node = start_node_with(&peers[0], &peers, rt.clone(), conf, kv_dir, true).await;
+    let mut storage = node.log_storage().clone();
+
+    let leader = <LeaderIdOf<Config> as RaftLeaderId>::new(1, 1);
+    let entries: Vec<Entry> = (1..=10)
+        .map(|index| <Entry as RaftEntry>::new(LogId::new(leader, index), EntryPayload::Blank))
+        .collect();
+    storage
+        .append(entries.clone(), IOFlushed::noop())
+        .await
+        .unwrap();
+    let snapshot = StoredSnapshot {
+        meta: SnapshotMetaOf::<Config> {
+            last_log_id: Some(LogId::new(leader, 5)),
+            last_membership: StoredMembershipOf::<Config>::default(),
+        },
+        data: SnapshotData {
+            node_id: 1,
+            files_data: SnapshotFileList {
+                dir: "ck-5".to_string(),
+                files: vec![],
+            },
+            ufs_applied: Some(LogId::new(leader, 3)),
+            op_id: 0,
+        },
+    };
+    storage.save_snapshot(snapshot).await.unwrap();
+    storage.purge(LogId::new(leader, 5)).await.unwrap();
+    assert!(storage
+        .try_get_log_entries(..)
+        .await
+        .unwrap()
+        .iter()
+        .all(|e| e.log_id().index > 5));
+
+    let fetched = factory.client(1).fetch_log_entries(4, 10).await.unwrap();
+    assert_eq!(fetched, entries[3..5]);
+    assert_eq!(
+        factory.client(1).fetch_log_entries(4, 5).await.unwrap(),
+        entries[3..5]
+    );
+    assert!(factory
+        .client(1)
+        .fetch_log_entries(6, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(factory
+        .client(1)
+        .fetch_log_entries(1, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    node.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

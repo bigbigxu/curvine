@@ -16,9 +16,10 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use crate::codec::{
-    FullSnapshot, LabCodec, ReplaceMemberRequest, ReplaceMemberResponse, ReportSnapshotRequest,
-    ReportSnapshotResponse,
+    FetchLogEntriesRequest, FetchLogEntriesResponse, FullSnapshot, LabCodec, ReplaceMemberRequest,
+    ReplaceMemberResponse, ReportSnapshotRequest, ReportSnapshotResponse,
 };
+use crate::log::RocksLogStorage;
 use crate::raft_node::swap_voter;
 use crate::rpc::{RaftClientFactory, RaftCode};
 use crate::snapshot::{
@@ -46,17 +47,27 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
     pub fn new(
         node_id: u64,
         raft: LabRaft<SM>,
+        log_storage: RocksLogStorage,
         factory: RaftClientFactory,
         snapshot_dirs: SnapshotDirManager,
         conf: Arc<JournalConf>,
         limit: LimitConf,
     ) -> Self {
-        Self::build(node_id, raft, factory, snapshot_dirs, conf, limit)
+        Self::build(
+            node_id,
+            raft,
+            log_storage,
+            factory,
+            snapshot_dirs,
+            conf,
+            limit,
+        )
     }
 
     fn build(
         node_id: u64,
         raft: LabRaft<SM>,
+        log_storage: RocksLogStorage,
         factory: RaftClientFactory,
         snapshot_dirs: SnapshotDirManager,
         conf: Arc<JournalConf>,
@@ -66,6 +77,7 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
         let service = RaftService {
             node_id,
             raft,
+            log_storage,
             factory,
             snapshot_dirs,
             conf,
@@ -89,6 +101,7 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
 pub struct RaftService<SM: SnapshotReportHandler> {
     node_id: u64,
     raft: LabRaft<SM>,
+    log_storage: RocksLogStorage,
     factory: RaftClientFactory,
     snapshot_dirs: SnapshotDirManager,
     conf: Arc<JournalConf>,
@@ -102,6 +115,7 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
         RaftHandler {
             node_id: self.node_id,
             raft: self.raft.clone(),
+            log_storage: self.log_storage.clone(),
             factory: self.factory.clone(),
             conf: self.conf.clone(),
             download_handler: Arc::new(Mutex::new(SnapshotDownloadHandler::new(
@@ -123,6 +137,7 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
 pub struct RaftHandler<SM: SnapshotReportHandler> {
     node_id: u64,
     raft: LabRaft<SM>,
+    log_storage: RocksLogStorage,
     factory: RaftClientFactory,
     conf: Arc<JournalConf>,
     download_handler: Arc<Mutex<SnapshotDownloadHandler>>,
@@ -293,6 +308,15 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
             RaftCode::ReplaceMember => {
                 let req = ReplaceMemberRequest::decode(header)?;
                 self.handle_replace_member(req).await?.encode()?
+            }
+
+            RaftCode::FetchLogEntries => {
+                let req = FetchLogEntriesRequest::decode(header)?;
+                let entries = self
+                    .log_storage
+                    .entries_retained(req.start_index, req.end_index)
+                    .await?;
+                FetchLogEntriesResponse { entries }.encode()?
             }
 
             RaftCode::Unknown => {

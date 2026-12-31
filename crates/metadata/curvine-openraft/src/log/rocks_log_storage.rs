@@ -72,6 +72,9 @@ impl RocksLogStorage {
     const SNAPSHOT_KEY: &str = "snapshot";
     const PHYSICAL_PURGED_KEY: &str = "physical_purged";
 
+    const RETAINED_PAGE_ENTRIES: usize = 1024;
+    const RETAINED_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
     pub fn new(conf: DBConf, format: bool) -> LabResult<Self> {
         let conf = conf
             .add_cf(Self::META_CF)
@@ -432,6 +435,185 @@ impl RocksLogStorage {
             );
         }
         Ok(())
+    }
+
+    /// Highest index below which openraft no longer owns log entries.
+    pub async fn retained_ceiling(&self) -> LabResult<u64> {
+        let db = self.db.clone();
+        let state = self.state.clone();
+        spawn_blocking(move || Self::read_retained_ceiling(&db, &state))
+            .await
+            .map_err(LabError::other)?
+    }
+
+    fn read_retained_ceiling(db: &DBEngine, state: &ArcRwLock<State>) -> LabResult<u64> {
+        let snapshot = Self::read_snapshot_from(db)?
+            .map(|s| s.index())
+            .unwrap_or(0);
+        let purged = state.read().last_purged.map_or(0, |id| id.index);
+        Ok(purged.max(snapshot))
+    }
+
+    /// Persist entries below the purge floor that UFS replay still needs.
+    /// Returns the number of newly written entries.
+    pub async fn save_retained_entries(&self, entries: Vec<Entry>) -> LabResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let db = self.db.clone();
+        let state = self.state.clone();
+        spawn_blocking(move || Self::save_retained_entries_blocking(&db, &state, entries))
+            .await
+            .map_err(LabError::other)?
+    }
+
+    fn save_retained_entries_blocking(
+        db: &DBEngine,
+        state: &ArcRwLock<State>,
+        entries: Vec<Entry>,
+    ) -> LabResult<usize> {
+        let ceiling = Self::read_retained_ceiling(db, state)?;
+
+        let mut prev_index: Option<u64> = None;
+        let mut first_index = None;
+        let mut batch = WriteBatch::new(db);
+        let mut writes = 0usize;
+        for entry in entries {
+            let index = entry.log_id_parts().1;
+            if index == 0 {
+                return err_ext!(LabError::invalid("retained entry has index 0"));
+            }
+            if let Some(prev) = prev_index {
+                if index != prev.saturating_add(1) {
+                    return err_ext!(LabError::invalid(format!(
+                        "non-contiguous retained entries: index {} does not follow {}",
+                        index, prev
+                    )));
+                }
+            } else {
+                first_index = Some(index);
+            }
+            prev_index = Some(index);
+            if index > ceiling {
+                return err_ext!(LabError::invalid(format!(
+                    "retained entry {} is above the purge floor {}",
+                    index, ceiling
+                )));
+            }
+            let key = Self::log_key(index);
+            match db.get_cf(Self::LOGS_CF, key)? {
+                Some(bytes) => {
+                    let existing = Entry::decode(&bytes)?;
+                    if existing != entry {
+                        return err_ext!(LabError::invalid(format!(
+                            "retained entry {} conflicts with the stored entry",
+                            index
+                        )));
+                    }
+                }
+                None => {
+                    batch.put_cf(Self::LOGS_CF, Self::log_key(index), entry.encode()?)?;
+                    writes += 1;
+                }
+            }
+        }
+        let Some(first_index) = first_index else {
+            return Ok(0);
+        };
+        let current_physical = state.read().physical_purged;
+        let lowered = if first_index <= current_physical {
+            let new_physical = first_index - 1;
+            batch.put_cf(
+                Self::META_CF,
+                Self::PHYSICAL_PURGED_KEY,
+                Self::log_key(new_physical),
+            )?;
+            Some(new_physical)
+        } else {
+            None
+        };
+        if writes == 0 && lowered.is_none() {
+            return Ok(0);
+        }
+        batch.commit_and_flush_wal(true)?;
+        if let Some(new_physical) = lowered {
+            let mut state = state.write();
+            if new_physical < state.physical_purged {
+                state.physical_purged = new_physical;
+            }
+        }
+        Ok(writes)
+    }
+
+    /// Read a contiguous page of on-disk entries regardless of the retained ceiling.
+    pub async fn entries_page(&self, start: u64, end: u64) -> LabResult<Vec<Entry>> {
+        if start == 0 || start > end {
+            return Ok(Vec::new());
+        }
+        let db = self.db.clone();
+        spawn_blocking(move || Self::read_retained_page(&db, start, end))
+            .await
+            .map_err(LabError::other)?
+    }
+
+    /// Read a contiguous page of on-disk entries, including entries openraft
+    /// has logically purged, scanning from `start` and stopping at `end` or a hole.
+    pub async fn entries_retained(&self, start: u64, end: u64) -> LabResult<Vec<Entry>> {
+        if start == 0 || start > end {
+            return Ok(Vec::new());
+        }
+        let db = self.db.clone();
+        let state = self.state.clone();
+        spawn_blocking(move || {
+            let end = end.min(Self::read_retained_ceiling(&db, &state)?);
+            if start > end {
+                return Ok(Vec::new());
+            }
+            Self::read_retained_page(&db, start, end)
+        })
+        .await
+        .map_err(LabError::other)?
+    }
+
+    fn read_retained_page(db: &DBEngine, start: u64, end: u64) -> LabResult<Vec<Entry>> {
+        let start_key = Self::log_key(start);
+        let end_key = if end == u64::MAX {
+            Self::log_key(u64::MAX)
+        } else {
+            Self::log_key(end.saturating_add(1))
+        };
+        let iter = db.range_scan(Self::LOGS_CF, &start_key, &end_key)?;
+        let mut res = Vec::new();
+        let mut expected = start;
+        let mut bytes = 0usize;
+        for item in iter {
+            let (key, value) = item?;
+            let index = RocksUtils::u64_from_bytes(&key)?;
+            if index != expected || index > end {
+                break;
+            }
+            if !res.is_empty()
+                && (res.len() >= Self::RETAINED_PAGE_ENTRIES
+                    || bytes.saturating_add(value.len()) > Self::RETAINED_PAGE_BYTES)
+            {
+                break;
+            }
+            let entry = Entry::decode(&value)?;
+            if entry.log_id_parts().1 != index {
+                return err_ext!(LabError::invalid(format!(
+                    "log entry stored under key {} carries index {}",
+                    index,
+                    entry.log_id_parts().1
+                )));
+            }
+            bytes += value.len();
+            res.push(entry);
+            expected = expected.saturating_add(1);
+            if res.len() >= Self::RETAINED_PAGE_ENTRIES {
+                break;
+            }
+        }
+        Ok(res)
     }
 }
 
@@ -1500,6 +1682,174 @@ mod tests {
         assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(20));
         assert_eq!(state.last_log_id.map(|l| l.index), Some(20));
         assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_retained_entries_fills_a_purged_gap_and_purges_it_later() {
+        let mut store = open("retained-gap", true);
+        store
+            .save_snapshot(stored_snapshot_ufs(5, 2))
+            .await
+            .unwrap();
+        store.purge(log_id(5)).await.unwrap();
+        assert_eq!(store.retained_ceiling().await.unwrap(), 5);
+        assert!(store.entry_at_retained(3).await.unwrap().is_none());
+
+        assert_eq!(
+            store
+                .save_retained_entries(blank_entries(3..=5))
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .save_retained_entries(blank_entries(3..=5))
+                .await
+                .unwrap(),
+            0
+        );
+
+        for index in 3..=5 {
+            assert_eq!(
+                store.entry_at_retained(index).await.unwrap(),
+                Some(blank_entry(index))
+            );
+        }
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
+        assert_eq!(
+            indices(&store.entries_retained(3, 5).await.unwrap()),
+            vec![3, 4, 5]
+        );
+        assert_eq!(
+            indices(&store.entries_retained(3, 4).await.unwrap()),
+            vec![3, 4]
+        );
+        // A hole stops the page in front of it.
+        assert!(store.entries_retained(2, 5).await.unwrap().is_empty());
+
+        store
+            .save_snapshot(stored_snapshot_ufs(5, 5))
+            .await
+            .unwrap();
+        store.purge(log_id(5)).await.unwrap();
+        assert!(store.entry_at_retained(3).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn save_retained_entries_rejects_conflicts_bad_order_and_entries_above_floor() {
+        let mut store = open("retained-validate", true);
+        store
+            .save_snapshot(stored_snapshot_ufs(5, 2))
+            .await
+            .unwrap();
+        store.purge(log_id(5)).await.unwrap();
+
+        assert_eq!(
+            store
+                .save_retained_entries(vec![entry_at(3, 1)])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .save_retained_entries(vec![entry_at(3, 2)])
+            .await
+            .is_err());
+        assert!(store
+            .save_retained_entries(vec![blank_entry(2), blank_entry(4)])
+            .await
+            .is_err());
+        assert!(store
+            .save_retained_entries(vec![blank_entry(6)])
+            .await
+            .is_err());
+        assert_eq!(
+            store.save_retained_entries(Vec::new()).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_retained_stops_at_the_retained_ceiling() {
+        let mut store = open("retained-ceiling", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store
+            .save_snapshot(stored_snapshot_ufs(5, 3))
+            .await
+            .unwrap();
+        store.purge(log_id(5)).await.unwrap();
+        assert_eq!(store.retained_ceiling().await.unwrap(), 5);
+
+        assert_eq!(
+            indices(&store.entries_retained(4, 10).await.unwrap()),
+            vec![4, 5]
+        );
+        assert!(store.entries_retained(6, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn entries_page_reads_across_the_retained_ceiling() {
+        let mut store = open("entries-page", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store
+            .save_snapshot(stored_snapshot_ufs(5, 3))
+            .await
+            .unwrap();
+        store.purge(log_id(5)).await.unwrap();
+
+        assert!(indices(&store.entries_page(3, 10).await.unwrap()).is_empty());
+        assert_eq!(
+            indices(&store.entries_page(4, 10).await.unwrap()),
+            vec![4, 5, 6, 7, 8, 9, 10]
+        );
+    }
+
+    #[tokio::test]
+    async fn save_retained_entries_lowers_the_physical_purge_floor() {
+        let mut store = open("retained-physical-floor", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store
+            .save_snapshot(stored_snapshot_ufs(10, 5))
+            .await
+            .unwrap();
+        store.purge(log_id(10)).await.unwrap();
+        assert!(store.entry_at_retained(3).await.unwrap().is_none());
+        assert!(store.entry_at_retained(6).await.unwrap().is_some());
+
+        store
+            .save_snapshot(stored_snapshot_ufs(10, 2))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .save_retained_entries(blank_entries(3..=5))
+                .await
+                .unwrap(),
+            3
+        );
+
+        store
+            .save_snapshot(stored_snapshot_ufs(10, 5))
+            .await
+            .unwrap();
+        store.purge(log_id(10)).await.unwrap();
+        for index in 3..=5 {
+            assert!(store.entry_at_retained(index).await.unwrap().is_none());
+        }
+        assert_eq!(
+            indices(&store.entries_retained(6, 10).await.unwrap()),
+            vec![6, 7, 8, 9, 10]
+        );
     }
 
     #[tokio::test]

@@ -180,3 +180,12 @@ message ReplaceMemberRequestProto {
 message ReplaceMemberResponseProto {
     bool replaced = 1;
 }
+
+message FetchLogEntriesRequestProto {
+    uint64 start_index = 1;
+    uint64 end_index = 2;
+}
+
+message FetchLogEntriesResponseProto {
+    repeated EntryProto entries = 1;
+}
