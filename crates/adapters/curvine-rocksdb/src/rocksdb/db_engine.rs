@@ -331,7 +331,7 @@ impl DBEngine {
 
         FileUtils::create_parent_dir(&checkpoint_path, true)?;
         let checkpoint = try_err!(Checkpoint::new(&self.db));
-        checkpoint.create_checkpoint(&checkpoint_path)?;
+        checkpoint.create_checkpoint_with_log_size(&checkpoint_path, u64::MAX)?;
 
         info!(
             "created checkpoint successfully, id: {}, path: {}, existed_before: {}",

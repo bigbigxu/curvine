@@ -22,9 +22,10 @@ use crate::master::quota::QuotaManager;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::MasterMonitor;
 use curvine_core_error::CommonResult;
+use curvine_error::{FsError, FsResult};
 use curvine_runtime::runtime::GroupExecutor;
-use curvine_runtime::runtime::ScheduledExecutor;
-use log::info;
+use curvine_runtime::runtime::{LoopTask, ScheduledExecutor};
+use log::{info, warn};
 use std::sync::Arc;
 
 pub struct MasterActor {
@@ -40,6 +41,7 @@ impl MasterActor {
     // brief write burst; a read lock unacquirable this long means a wedge.
     const FS_DIR_WATCHDOG_INTERVAL_MS: u64 = 1000;
     const FS_DIR_WATCHDOG_STALL_THRESHOLD_MS: i64 = 15000;
+    const METADATA_PREFLUSH_INTERVAL_MS: u64 = 1000;
 
     pub fn new(
         fs: MasterFilesystem,
@@ -67,6 +69,7 @@ impl MasterActor {
             self.quota_manager.clone(),
         )?;
         Self::start_fs_dir_watchdog(self.fs.clone())?;
+        Self::start_metadata_preflush(self.fs.clone())?;
         self.start_session_reaper()?;
         self.start_trash_expunger()?;
         self.start_pending_trash_purger()?;
@@ -145,6 +148,17 @@ impl MasterActor {
         Ok(())
     }
 
+    fn start_metadata_preflush(fs: MasterFilesystem) -> CommonResult<()> {
+        let scheduler =
+            ScheduledExecutor::new("metadata-preflush", Self::METADATA_PREFLUSH_INTERVAL_MS);
+        scheduler.start(MetadataPreflushTask { fs })?;
+        info!(
+            "metadata preflush scheduler started, interval {} ms",
+            Self::METADATA_PREFLUSH_INTERVAL_MS
+        );
+        Ok(())
+    }
+
     pub fn start_ttl_scheduler(&mut self) -> CommonResult<()> {
         info!("Starting inode ttl scheduler.");
 
@@ -210,5 +224,24 @@ impl MasterActor {
 
         scheduler.start(task)?;
         Ok(())
+    }
+}
+
+struct MetadataPreflushTask {
+    fs: MasterFilesystem,
+}
+
+impl LoopTask for MetadataPreflushTask {
+    type Error = FsError;
+
+    fn run(&self) -> FsResult<()> {
+        if let Err(err) = self.fs.maybe_preflush_metadata() {
+            warn!("metadata preflush failed: {}", err);
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) -> bool {
+        self.fs.master_monitor.is_stop()
     }
 }

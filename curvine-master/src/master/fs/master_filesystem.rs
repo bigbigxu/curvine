@@ -2835,6 +2835,28 @@ impl MasterFilesystem {
         fs_dir.create_snapshot(force)
     }
 
+    pub fn maybe_preflush_metadata(&self) -> FsResult<()> {
+        let entries = {
+            let fs_dir = self.fs_dir.read();
+            fs_dir.journal_writer.take_preflush_request()
+        };
+        let Some(entries) = entries else {
+            return Ok(());
+        };
+        if !self.master_monitor.is_serving() {
+            return Ok(());
+        }
+        let fs_dir = self.fs_dir.read();
+        fs_dir
+            .flush_mem_async()
+            .map_err(|e| FsError::common(format!("metadata preflush failed: {e}")))?;
+        info!(
+            "scheduled metadata preflush for leader snapshot, entries {}",
+            entries
+        );
+        Ok(())
+    }
+
     // Add a test worker and unit tests will use it.
     pub fn add_test_worker(&self, worker: WorkerInfo) {
         let mut wm = self.worker_manager.write();

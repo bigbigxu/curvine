@@ -51,6 +51,8 @@ pub struct JournalWriter {
     confirm: Option<JournalConfirm>,
 
     snapshot_in_flight: AtomicBool,
+    preflush_pending: AtomicBool,
+    preflush_armed: AtomicBool,
 
     leader_create_snapshot: bool,
     snapshot_entries: u64,
@@ -80,6 +82,8 @@ impl JournalWriter {
             receiver: Mutex::new(Some(receiver)),
             confirm,
             snapshot_in_flight: AtomicBool::new(false),
+            preflush_pending: AtomicBool::new(false),
+            preflush_armed: AtomicBool::new(false),
             leader_create_snapshot: conf.leader_creates_snapshot(),
             snapshot_entries: conf.snapshot_entries,
             snapshot_min_interval_ms: conf.snapshot_min_interval.as_millis(),
@@ -159,6 +163,11 @@ impl JournalWriter {
         }
 
         let entries = self.entries_since_snapshot.add_and_get(1);
+        let preflush_threshold = self.snapshot_entries - self.snapshot_entries / 10;
+        if entries >= preflush_threshold && !self.preflush_armed.get() {
+            self.preflush_armed.set(true);
+            self.preflush_pending.set(true);
+        }
         if entries < self.snapshot_entries {
             return Ok(());
         }
@@ -228,9 +237,19 @@ impl JournalWriter {
         }
 
         self.entries_since_snapshot.set(0);
+        self.preflush_armed.set(false);
+        self.preflush_pending.set(false);
         self.last_snapshot_ms.set(now);
 
         Ok(LeaderSnapshotInfo { dir, cost_ms })
+    }
+
+    pub fn take_preflush_request(&self) -> Option<u64> {
+        if self.preflush_pending.compare_and_set(true, false) {
+            Some(self.entries_since_snapshot.get())
+        } else {
+            None
+        }
     }
 
     fn next_checkpoint_id(&self, fs_dir: &FsDir) -> u64 {
@@ -873,6 +892,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         writer.maybe_emit_snapshot(&fs_dir)?;
         assert_eq!(checkpoint_dirs(&conf).len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn arms_preflush_before_snapshot_and_clears_after() -> FsResult<()> {
+        let mut conf = test_conf("snapshot_preflush");
+        conf.journal.snapshot_entries = 10;
+        conf.journal.snapshot_min_interval = DurationUnit::new(0);
+        let writer = Arc::new(build_writer(&conf)?);
+        let fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        for _ in 0..8 {
+            writer.maybe_emit_snapshot(&fs_dir)?;
+        }
+        assert_eq!(writer.take_preflush_request(), None);
+
+        writer.maybe_emit_snapshot(&fs_dir)?;
+        assert_eq!(writer.take_preflush_request(), Some(9));
+
+        writer.maybe_emit_snapshot(&fs_dir)?;
+        assert_eq!(writer.entries_since_snapshot.get(), 0);
+        assert_eq!(writer.take_preflush_request(), None);
+
+        for _ in 0..8 {
+            writer.maybe_emit_snapshot(&fs_dir)?;
+        }
+        assert_eq!(writer.take_preflush_request(), None);
+        writer.maybe_emit_snapshot(&fs_dir)?;
+        assert_eq!(writer.take_preflush_request(), Some(9));
 
         Ok(())
     }

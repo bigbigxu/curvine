@@ -1332,6 +1332,10 @@ impl FsDir {
         self.store.create_checkpoint(id, self.last_inode_id())
     }
 
+    pub fn flush_mem_async(&self) -> CommonResult<()> {
+        self.store.flush_mem_async()
+    }
+
     pub(crate) fn create_snapshot(&self, force: bool) -> FsResult<LeaderSnapshotInfo> {
         self.journal_writer.create_snapshot(self, force)
     }

@@ -1348,6 +1348,10 @@ impl InodeStore {
         result
     }
 
+    pub fn flush_mem_async(&self) -> CommonResult<()> {
+        self.store.db.flush_mem(false)
+    }
+
     /// Persist `last_inode_id`, never lowering the watermark an earlier checkpoint
     /// already recorded: the persisted value must be monotonic even if a caller
     /// passes a stale allocator value.
